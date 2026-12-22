@@ -1,0 +1,961 @@
+#import "VRMMetalRenderer.h"
+#import "VRMModel.h"
+#import <Metal/Metal.h>
+#import <UIKit/UIKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <simd/simd.h>
+#import <vector>
+#import <unordered_map>
+#import <cmath>
+
+static const int kMaxJoints = 256;
+
+struct VRMFrameUniforms {
+    simd_float4x4 viewProj;
+    simd_float4x4 modelMatrix;
+    simd_float4 lightDir;
+    simd_float4 cameraPos;
+    simd_float4 baseColor;
+    simd_float4 shadeColor;
+    float alphaCutoff;
+    int useSkinning;
+    int alphaMode;
+    float pad;
+};
+
+struct VRMBgUniforms {
+    simd_float4 solidColor;
+    int mode; // 0=solid, 1=image, 2=cameraNV12
+    int mirrorX;
+    int rotateQuarterTurns; // 0, 1(90), 2(180), 3(270)
+    int fullRange;
+};
+
+struct VRMConvUniforms {
+    int width;
+    int height;
+    int fullRange;
+    int rotateQuarterTurns;
+    int mirrorX;
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+static const char * const kVRMMetalShaderSourceC = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct VRMVertexIn {
+    float3 position;
+    float3 normal;
+    float2 uv;
+    ushort4 joints;
+    float4 weights;
+};
+
+struct VRMFrameUniforms {
+    float4x4 viewProj;
+    float4x4 modelMatrix;
+    float4 lightDir;
+    float4 cameraPos;
+    float4 baseColor;
+    float4 shadeColor;
+    float alphaCutoff;
+    int useSkinning;
+    int alphaMode;
+    float pad;
+};
+
+struct VRMVertexOut {
+    float4 position [[position]];
+    float3 worldNormal;
+    float3 worldPos;
+    float2 uv;
+};
+
+vertex VRMVertexOut vrm_vertex_main(
+    const device VRMVertexIn *verts [[buffer(0)]],
+    constant VRMFrameUniforms &u [[buffer(1)]],
+    const device float4x4 *jointMats [[buffer(2)]],
+    uint vid [[vertex_id]])
+{
+    VRMVertexIn v = verts[vid];
+    float4 pos = float4(v.position, 1.0);
+    float3 nrm = v.normal;
+
+    if (u.useSkinning != 0) {
+        float4x4 skinMat =
+            jointMats[min((uint)v.joints.x, 255u)] * v.weights.x +
+            jointMats[min((uint)v.joints.y, 255u)] * v.weights.y +
+            jointMats[min((uint)v.joints.z, 255u)] * v.weights.z +
+            jointMats[min((uint)v.joints.w, 255u)] * v.weights.w;
+        pos = skinMat * pos;
+        nrm = (skinMat * float4(nrm, 0.0)).xyz;
+    }
+
+    float4 worldPos = u.modelMatrix * pos;
+    float3 worldN = normalize((u.modelMatrix * float4(nrm, 0.0)).xyz + float3(1e-5));
+
+    VRMVertexOut out;
+    out.position = u.viewProj * worldPos;
+    out.worldNormal = worldN;
+    out.worldPos = worldPos.xyz;
+    out.uv = v.uv;
+    return out;
+}
+
+fragment float4 vrm_fragment_main(
+    VRMVertexOut in [[stage_in]],
+    constant VRMFrameUniforms &u [[buffer(1)]],
+    texture2d<float> baseTex [[texture(0)]])
+{
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::repeat);
+    float4 texCol = baseTex.sample(s, in.uv);
+    float4 albedo = texCol * u.baseColor;
+
+    if (u.alphaMode == 1 && albedo.a < u.alphaCutoff) {
+        discard_fragment();
+    }
+
+    // MToon-style cel shading + soft rim light
+    float3 N = normalize(in.worldNormal);
+    float3 L = normalize(u.lightDir.xyz);
+    float3 V = normalize(u.cameraPos.xyz - in.worldPos);
+
+    float ndl = dot(N, L);
+    float toonStep = smoothstep(-0.08, 0.14, ndl);
+    float3 litColor = albedo.rgb;
+    float3 shadeColor = albedo.rgb * u.shadeColor.rgb;
+    float3 finalRGB = mix(shadeColor, litColor, toonStep);
+
+    // Subtle rim highlight
+    float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.2) * 0.16;
+    finalRGB += float3(rim);
+
+    return float4(clamp(finalRGB, 0.0, 1.0), albedo.a);
+}
+
+struct BGOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct VRMBgUniforms {
+    float4 solidColor;
+    int mode;
+    int mirrorX;
+    int rotateQuarterTurns;
+    int fullRange;
+};
+
+vertex BGOut bg_vertex_main(uint vid [[vertex_id]]) {
+    float2 pos[4] = {
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0),
+        float2(-1.0,  1.0),
+        float2( 1.0,  1.0)
+    };
+    float2 uv[4] = {
+        float2(0.0, 1.0),
+        float2(1.0, 1.0),
+        float2(0.0, 0.0),
+        float2(1.0, 0.0)
+    };
+    BGOut out;
+    out.position = float4(pos[vid], 0.999, 1.0);
+    out.uv = uv[vid];
+    return out;
+}
+
+fragment float4 bg_fragment_main(
+    BGOut in [[stage_in]],
+    constant VRMBgUniforms &u [[buffer(0)]],
+    texture2d<float> bgImage [[texture(0)]],
+    texture2d<float> camY [[texture(1)]],
+    texture2d<float> camUV [[texture(2)]])
+{
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    if (u.mode == 0) {
+        // Subtle vertical studio gradient from solidColor
+        float grad = mix(0.84, 1.12, 1.0 - in.uv.y);
+        return float4(clamp(u.solidColor.rgb * grad, 0.0, 1.0), 1.0);
+    } else if (u.mode == 1) {
+        return bgImage.sample(s, in.uv);
+    } else {
+        float2 uv = in.uv;
+        if (u.mirrorX != 0) uv.x = 1.0 - uv.x;
+        if (u.rotateQuarterTurns == 1) uv = float2(1.0 - uv.y, uv.x);
+        else if (u.rotateQuarterTurns == 2) uv = float2(1.0 - uv.x, 1.0 - uv.y);
+        else if (u.rotateQuarterTurns == 3) uv = float2(uv.y, 1.0 - uv.x);
+        float y = camY.sample(s, uv).r;
+        float2 cbcr = camUV.sample(s, uv).rg - float2(0.5, 0.5);
+        float yAdj = (u.fullRange != 0) ? y : ((y - 0.062745) * 1.164384);
+        float r = yAdj + 1.402 * cbcr.y;
+        float g = yAdj - 0.344136 * cbcr.x - 0.714136 * cbcr.y;
+        float b = yAdj + 1.772 * cbcr.x;
+        return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
+    }
+}
+
+struct VRMConvUniforms {
+    int width;
+    int height;
+    int fullRange;
+    int rotateQuarterTurns;
+    int mirrorX;
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+static inline float2 mapOutputToSrcUV(uint2 gid, int outW, int outH, int rot, int mirrorX) {
+    float u = (float(gid.x) + 0.5) / float(outW);
+    float v = (float(gid.y) + 0.5) / float(outH);
+    if (mirrorX != 0) u = 1.0 - u;
+    if (rot == 1) return float2(v, 1.0 - u);
+    if (rot == 2) return float2(1.0 - u, 1.0 - v);
+    if (rot == 3) return float2(1.0 - v, u);
+    return float2(u, v);
+}
+
+kernel void bgra_to_nv12_y(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> outY [[texture(1)]],
+    constant VRMConvUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= outY.get_width() || gid.y >= outY.get_height()) return;
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = mapOutputToSrcUV(gid, u.width, u.height, u.rotateQuarterTurns, u.mirrorX);
+    float3 rgb = srcTex.sample(s, uv).rgb;
+    float y = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+    if (u.fullRange == 0) {
+        y = y * (219.0 / 255.0) + (16.0 / 255.0);
+    }
+    outY.write(float4(clamp(y, 0.0, 1.0), 0, 0, 1), gid);
+}
+
+kernel void bgra_to_nv12_uv(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> outUV [[texture(1)]],
+    constant VRMConvUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= outUV.get_width() || gid.y >= outUV.get_height()) return;
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    uint2 fullPos = uint2(gid.x * 2, gid.y * 2);
+    float2 uv = mapOutputToSrcUV(fullPos, u.width, u.height, u.rotateQuarterTurns, u.mirrorX);
+    float3 rgb = srcTex.sample(s, uv).rgb;
+    float cb = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b + 0.5;
+    float cr =  0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b + 0.5;
+    if (u.fullRange == 0) {
+        cb = (cb - 0.5) * (224.0 / 255.0) + 0.5;
+        cr = (cr - 0.5) * (224.0 / 255.0) + 0.5;
+    }
+    outUV.write(float4(clamp(cb, 0.0, 1.0), clamp(cr, 0.0, 1.0), 0, 1), gid);
+}
+)";
+
+static simd_float4x4 VRMPerspective(float fovYRad, float aspect, float nearZ, float farZ) {
+    float ys = 1.0f / tanf(fovYRad * 0.5f);
+    float xs = ys / aspect;
+    float zs = farZ / (nearZ - farZ);
+    simd_float4x4 m = {0};
+    m.columns[0] = simd_make_float4(xs, 0, 0, 0);
+    m.columns[1] = simd_make_float4(0, ys, 0, 0);
+    m.columns[2] = simd_make_float4(0, 0, zs, -1);
+    m.columns[3] = simd_make_float4(0, 0, zs * nearZ, 0);
+    return m;
+}
+
+static simd_float4x4 VRMLookAt(simd_float3 eye, simd_float3 target, simd_float3 up) {
+    simd_float3 z = simd_normalize(eye - target);
+    simd_float3 x = simd_normalize(simd_cross(up, z));
+    simd_float3 y = simd_cross(z, x);
+    simd_float4x4 m = matrix_identity_float4x4;
+    m.columns[0] = simd_make_float4(x.x, y.x, z.x, 0);
+    m.columns[1] = simd_make_float4(x.y, y.y, z.y, 0);
+    m.columns[2] = simd_make_float4(x.z, y.z, z.z, 0);
+    m.columns[3] = simd_make_float4(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1);
+    return m;
+}
+
+static simd_float4 VRMParseHexColor(NSString *hex) {
+    if (![hex isKindOfClass:[NSString class]]) return simd_make_float4(0.086f, 0.098f, 0.145f, 1.0f);
+    NSString *clean = [hex stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    if (clean.length != 6) return simd_make_float4(0.086f, 0.098f, 0.145f, 1.0f);
+    unsigned int val = 0;
+    [[NSScanner scannerWithString:clean] scanHexInt:&val];
+    return simd_make_float4(((val >> 16) & 0xFF) / 255.0f,
+                            ((val >> 8) & 0xFF) / 255.0f,
+                            (val & 0xFF) / 255.0f,
+                            1.0f);
+}
+
+static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32_t> &inds,
+                               simd_float3 center, simd_float3 radii, int stacks, int slices) {
+    uint32_t base = (uint32_t)verts.size();
+    for (int i = 0; i <= stacks; i++) {
+        float v = (float)i / (float)stacks;
+        float phi = v * (float)M_PI;
+        for (int j = 0; j <= slices; j++) {
+            float u = (float)j / (float)slices;
+            float theta = u * 2.0f * (float)M_PI;
+            simd_float3 n = simd_make_float3(sinf(phi) * cosf(theta), cosf(phi), sinf(phi) * sinf(theta));
+            VRMVertex vx;
+            vx.position = center + n * radii;
+            vx.normal = simd_normalize(n / radii);
+            vx.uv = simd_make_float2(u, v);
+            vx.joints = simd_make_ushort4(0, 0, 0, 0);
+            vx.weights = simd_make_float4(1, 0, 0, 0);
+            verts.push_back(vx);
+        }
+    }
+    int ring = slices + 1;
+    for (int i = 0; i < stacks; i++) {
+        for (int j = 0; j < slices; j++) {
+            uint32_t a = base + i * ring + j;
+            uint32_t b = a + ring;
+            inds.push_back(a); inds.push_back(b); inds.push_back(a + 1);
+            inds.push_back(a + 1); inds.push_back(b); inds.push_back(b + 1);
+        }
+    }
+}
+
+@interface VRMMetalRenderer () {
+    CVMetalTextureCacheRef _textureCache;
+    CVPixelBufferPoolRef _nv12Pool;
+    size_t _poolWidth;
+    size_t _poolHeight;
+    OSType _poolFormat;
+    CFAbsoluteTime _lastRenderTime;
+    std::vector<simd_float4x4> _jointMatrices;
+}
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
+@property (nonatomic, strong) id<MTLRenderPipelineState> opaquePipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> blendPipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> bgPipeline;
+@property (nonatomic, strong) id<MTLComputePipelineState> nv12YPipeline;
+@property (nonatomic, strong) id<MTLComputePipelineState> nv12UVPipeline;
+@property (nonatomic, strong) id<MTLDepthStencilState> depthWriteState;
+@property (nonatomic, strong) id<MTLDepthStencilState> depthReadOnlyState;
+@property (nonatomic, strong) id<MTLDepthStencilState> depthDisabledState;
+@property (nonatomic, strong) id<MTLTexture> renderColorTex;
+@property (nonatomic, strong) id<MTLTexture> renderDepthTex;
+@property (nonatomic, strong) id<MTLTexture> whiteTex;
+@property (nonatomic, strong) id<MTLTexture> customBgTex;
+@property (nonatomic, strong) id<MTLBuffer> jointBuffer;
+
+// Fallback procedural 3D test head buffers
+@property (nonatomic, strong) id<MTLBuffer> fallbackHeadVB;
+@property (nonatomic, strong) id<MTLBuffer> fallbackHeadIB;
+@property (nonatomic, assign) NSUInteger fallbackHeadIndexCount;
+@property (nonatomic, strong) id<MTLBuffer> fallbackEyesVB;
+@property (nonatomic, strong) id<MTLBuffer> fallbackEyesIB;
+@property (nonatomic, assign) NSUInteger fallbackEyesIndexCount;
+
+@property (nonatomic, strong, nullable) VRMModel *vrmModel;
+@property (nonatomic, copy) NSString *loadedModelPath;
+@property (nonatomic, copy, readwrite) NSString *loadedModelDisplayName;
+@property (nonatomic, assign, readwrite) BOOL hasLoadedVRM;
+@property (nonatomic, strong) NSDate *bgImageModDate;
+@end
+
+@implementation VRMMetalRenderer
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _device = MTLCreateSystemDefaultDevice();
+        _commandQueue = [_device newCommandQueue];
+        _jointMatrices.resize(kMaxJoints, matrix_identity_float4x4);
+        _loadedModelDisplayName = @"内置测试3D头模";
+        _lastRenderTime = CFAbsoluteTimeGetCurrent();
+
+        if (_device) {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, _device, NULL, &_textureCache);
+            [self setupPipelines];
+            [self setupFallbackAvatar];
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_nv12Pool) CVPixelBufferPoolRelease(_nv12Pool);
+    if (_textureCache) CFRelease(_textureCache);
+}
+
+- (void)setupPipelines {
+    NSError *err = nil;
+    NSString *shaderSrc = [NSString stringWithUTF8String:kVRMMetalShaderSourceC];
+    id<MTLLibrary> lib = [_device newLibraryWithSource:shaderSrc options:nil error:&err];
+    if (!lib) {
+        [VRMCamConfig appendDiagnosticLog:[NSString stringWithFormat:@"Metal Shader 编译失败: %@", err.localizedDescription]];
+        return;
+    }
+
+    MTLRenderPipelineDescriptor *vrmDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    vrmDesc.vertexFunction = [lib newFunctionWithName:@"vrm_vertex_main"];
+    vrmDesc.fragmentFunction = [lib newFunctionWithName:@"vrm_fragment_main"];
+    vrmDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    vrmDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    _opaquePipeline = [_device newRenderPipelineStateWithDescriptor:vrmDesc error:&err];
+
+    vrmDesc.colorAttachments[0].blendingEnabled = YES;
+    vrmDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    vrmDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    vrmDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    vrmDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    _blendPipeline = [_device newRenderPipelineStateWithDescriptor:vrmDesc error:&err];
+
+    MTLRenderPipelineDescriptor *bgDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    bgDesc.vertexFunction = [lib newFunctionWithName:@"bg_vertex_main"];
+    bgDesc.fragmentFunction = [lib newFunctionWithName:@"bg_fragment_main"];
+    bgDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    bgDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    _bgPipeline = [_device newRenderPipelineStateWithDescriptor:bgDesc error:&err];
+
+    _nv12YPipeline = [_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"bgra_to_nv12_y"] error:&err];
+    _nv12UVPipeline = [_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"bgra_to_nv12_uv"] error:&err];
+
+    MTLDepthStencilDescriptor *dsWrite = [[MTLDepthStencilDescriptor alloc] init];
+    dsWrite.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dsWrite.depthWriteEnabled = YES;
+    _depthWriteState = [_device newDepthStencilStateWithDescriptor:dsWrite];
+
+    MTLDepthStencilDescriptor *dsRead = [[MTLDepthStencilDescriptor alloc] init];
+    dsRead.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dsRead.depthWriteEnabled = NO;
+    _depthReadOnlyState = [_device newDepthStencilStateWithDescriptor:dsRead];
+
+    MTLDepthStencilDescriptor *dsOff = [[MTLDepthStencilDescriptor alloc] init];
+    dsOff.depthCompareFunction = MTLCompareFunctionAlways;
+    dsOff.depthWriteEnabled = NO;
+    _depthDisabledState = [_device newDepthStencilStateWithDescriptor:dsOff];
+
+    _jointBuffer = [_device newBufferWithLength:kMaxJoints * sizeof(simd_float4x4) options:MTLResourceStorageModeShared];
+
+    MTLTextureDescriptor *wDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+    _whiteTex = [_device newTextureWithDescriptor:wDesc];
+    uint8_t px[4] = {255, 255, 255, 255};
+    [_whiteTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:4];
+}
+
+- (void)setupFallbackAvatar {
+    std::vector<VRMVertex> headVerts;
+    std::vector<uint32_t> headInds;
+    // Stylized head + neck + shoulders
+    VRMBuildSphereMesh(headVerts, headInds, simd_make_float3(0, 0.08f, 0), simd_make_float3(0.14f, 0.16f, 0.14f), 20, 28);
+    VRMBuildSphereMesh(headVerts, headInds, simd_make_float3(0, -0.10f, 0), simd_make_float3(0.055f, 0.07f, 0.055f), 10, 16);
+    VRMBuildSphereMesh(headVerts, headInds, simd_make_float3(0, -0.26f, 0), simd_make_float3(0.24f, 0.16f, 0.11f), 14, 22);
+
+    _fallbackHeadVB = [_device newBufferWithBytes:headVerts.data() length:headVerts.size() * sizeof(VRMVertex) options:MTLResourceStorageModeShared];
+    _fallbackHeadIB = [_device newBufferWithBytes:headInds.data() length:headInds.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    _fallbackHeadIndexCount = headInds.size();
+
+    std::vector<VRMVertex> eyeVerts;
+    std::vector<uint32_t> eyeInds;
+    VRMBuildSphereMesh(eyeVerts, eyeInds, simd_make_float3(-0.05f, 0.10f, 0.125f), simd_make_float3(0.022f, 0.026f, 0.015f), 10, 14);
+    VRMBuildSphereMesh(eyeVerts, eyeInds, simd_make_float3( 0.05f, 0.10f, 0.125f), simd_make_float3(0.022f, 0.026f, 0.015f), 10, 14);
+    VRMBuildSphereMesh(eyeVerts, eyeInds, simd_make_float3( 0.0f,  0.02f, 0.132f), simd_make_float3(0.030f, 0.014f, 0.012f), 8, 12);
+
+    _fallbackEyesVB = [_device newBufferWithBytes:eyeVerts.data() length:eyeVerts.size() * sizeof(VRMVertex) options:MTLResourceStorageModeShared];
+    _fallbackEyesIB = [_device newBufferWithBytes:eyeInds.data() length:eyeInds.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    _fallbackEyesIndexCount = eyeInds.size();
+}
+
+- (void)reloadBackgroundImageIfNeeded {
+    NSString *bgPath = [VRMCamConfig backgroundImagePath];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:bgPath error:nil];
+    NSDate *mod = attrs[NSFileModificationDate];
+    if (!mod) {
+        _customBgTex = nil;
+        _bgImageModDate = nil;
+        return;
+    }
+    if (_bgImageModDate && [_bgImageModDate isEqualToDate:mod] && _customBgTex) return;
+
+    UIImage *img = [UIImage imageWithContentsOfFile:bgPath];
+    if (!img || !img.CGImage) return;
+    size_t w = std::min<size_t>(CGImageGetWidth(img.CGImage), 1080);
+    size_t h = std::min<size_t>(CGImageGetHeight(img.CGImage), 1920);
+    std::vector<uint8_t> rgba(w * h * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img.CGImage);
+    CGContextRelease(ctx);
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:desc];
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba.data() bytesPerRow:w * 4];
+    _customBgTex = tex;
+    _bgImageModDate = mod;
+}
+
+- (void)applyConfig:(VRMCamConfig *)config {
+    if (!_device) return;
+    if (config.backgroundMode == VRMCamBackgroundModeCustomImage) {
+        [self reloadBackgroundImageIfNeeded];
+    }
+
+    NSString *desiredPath = [config selectedModelFullPath];
+    if (desiredPath.length == 0) {
+        _vrmModel = nil;
+        _loadedModelPath = nil;
+        _loadedModelDisplayName = @"内置测试3D头模";
+        _hasLoadedVRM = NO;
+        return;
+    }
+    if ([_loadedModelPath isEqualToString:desiredPath] && _vrmModel != nil) {
+        return;
+    }
+    NSError *err = nil;
+    VRMModel *loaded = [VRMModel loadFromFile:desiredPath device:_device error:&err];
+    if (loaded) {
+        _vrmModel = loaded;
+        _loadedModelPath = desiredPath;
+        _loadedModelDisplayName = loaded.modelName;
+        _hasLoadedVRM = YES;
+        NSLog(@"[VRMCam] Loaded VRM model: %@ (primitives=%lu, vrm1=%d)",
+              loaded.modelName, (unsigned long)loaded->primitives.size(), loaded.isVRM1);
+    } else {
+        [VRMCamConfig appendDiagnosticLog:[NSString stringWithFormat:@"加载模型失败，已降级为测试头模 (%@): %@", desiredPath.lastPathComponent, err.localizedDescription]];
+        _vrmModel = nil;
+        _loadedModelPath = nil;
+        _loadedModelDisplayName = @"内置测试3D头模（加载失败已降级）";
+        _hasLoadedVRM = NO;
+    }
+}
+
+- (void)ensureRenderTargetsForWidth:(size_t)w height:(size_t)h {
+    if (_renderColorTex && _renderColorTex.width == w && _renderColorTex.height == h) return;
+
+    MTLTextureDescriptor *cDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    cDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    cDesc.storageMode = MTLStorageModePrivate;
+    _renderColorTex = [_device newTextureWithDescriptor:cDesc];
+
+    MTLTextureDescriptor *dDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+    dDesc.usage = MTLTextureUsageRenderTarget;
+    dDesc.storageMode = MTLStorageModePrivate;
+    _renderDepthTex = [_device newTextureWithDescriptor:dDesc];
+}
+
+- (void)ensureOutputPoolForWidth:(size_t)w height:(size_t)h format:(OSType)fmt {
+    if (_nv12Pool && _poolWidth == w && _poolHeight == h && _poolFormat == fmt) return;
+    if (_nv12Pool) {
+        CVPixelBufferPoolRelease(_nv12Pool);
+        _nv12Pool = NULL;
+    }
+    NSDictionary *poolAttrs = @{ (id)kCVPixelBufferPoolMinimumBufferCountKey: @(4) };
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(fmt),
+        (id)kCVPixelBufferWidthKey: @(w),
+        (id)kCVPixelBufferHeightKey: @(h),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES
+    };
+    CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs, (__bridge CFDictionaryRef)pbAttrs, &_nv12Pool);
+    _poolWidth = w;
+    _poolHeight = h;
+    _poolFormat = fmt;
+}
+
+- (nullable CVPixelBufferRef)renderFrameForSourceBuffer:(CVPixelBufferRef)sourceBuffer
+                                              faceState:(VRMFaceState)faceState
+                                                 config:(VRMCamConfig *)config {
+    if (!_device || !_commandQueue || !_opaquePipeline || !sourceBuffer) return NULL;
+
+    size_t srcW = CVPixelBufferGetWidth(sourceBuffer);
+    size_t srcH = CVPixelBufferGetHeight(sourceBuffer);
+    OSType srcFmt = CVPixelBufferGetPixelFormatType(sourceBuffer);
+    if (srcW == 0 || srcH == 0) return NULL;
+
+    BOOL isNV12Full = (srcFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    BOOL isNV12Video = (srcFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    BOOL isNV12 = isNV12Full || isNV12Video;
+    if (!isNV12 && srcFmt != kCVPixelFormatType_32BGRA) {
+        return NULL;
+    }
+
+    // Determine portrait render size (render upright, then rotate into sensor buffer if landscape)
+    int rotTurns = 0;
+    int overrideVal = (int)lroundf(config.rotationOverride);
+    if (overrideVal >= 1 && overrideVal <= 4) {
+        rotTurns = overrideVal - 1;
+    } else if (srcW > srcH) {
+        // Front camera NV12 buffers on iOS are typically landscape-right (90 deg rotated)
+        rotTurns = 1;
+    }
+
+    size_t renW = (rotTurns == 1 || rotTurns == 3) ? srcH : srcW;
+    size_t renH = (rotTurns == 1 || rotTurns == 3) ? srcW : srcH;
+    // Cap internal render resolution to 720p portrait for smooth 30fps
+    if (renW > 720 || renH > 1280) {
+        float sc = std::min(720.0f / (float)renW, 1280.0f / (float)renH);
+        renW = std::max<size_t>(2, ((size_t)(renW * sc)) & ~1ULL);
+        renH = std::max<size_t>(2, ((size_t)(renH * sc)) & ~1ULL);
+    }
+
+    [self ensureRenderTargetsForWidth:renW height:renH];
+    [self ensureOutputPoolForWidth:srcW height:srcH format:srcFmt];
+    if (!_nv12Pool) return NULL;
+
+    CVPixelBufferRef outBuf = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _nv12Pool, &outBuf) != kCVReturnSuccess || !outBuf) {
+        return NULL;
+    }
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    float dt = (float)(now - _lastRenderTime);
+    _lastRenderTime = now;
+    if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / 30.0f;
+
+    // Update VRM pose, expressions, and spring bones
+    if (_vrmModel) {
+        [_vrmModel resetPoseToRest];
+        [_vrmModel applyNaturalArmPose];
+
+        // Subtle idle breathing
+        float breath = sinf((float)now * 2.1f) * 0.015f;
+        auto chestIt = _vrmModel->humanoidBones.find("chest");
+        if (chestIt != _vrmModel->humanoidBones.end()) {
+            int idx = chestIt->second;
+            simd_quatf qb = simd_quaternion(breath, simd_make_float3(1, 0, 0));
+            _vrmModel->nodes[idx].rotation = simd_normalize(simd_mul(_vrmModel->nodes[idx].baseRotation, qb));
+        }
+
+        if (config.enableFaceTracking) {
+            float yawSign = _vrmModel.isVRM1 ? 1.0f : -1.0f;
+            auto applyRot = [&](const char *bone, float yaw, float pitch, float roll) {
+                auto it = _vrmModel->humanoidBones.find(bone);
+                if (it == _vrmModel->humanoidBones.end()) return;
+                int idx = it->second;
+                if (idx < 0 || idx >= (int)_vrmModel->nodes.size()) return;
+                simd_quatf qy = simd_quaternion(yaw * yawSign, simd_make_float3(0, 1, 0));
+                simd_quatf qp = simd_quaternion(pitch, simd_make_float3(1, 0, 0));
+                simd_quatf qr = simd_quaternion(roll * yawSign, simd_make_float3(0, 0, 1));
+                simd_quatf delta = simd_mul(qy, simd_mul(qp, qr));
+                _vrmModel->nodes[idx].rotation = simd_normalize(simd_mul(_vrmModel->nodes[idx].baseRotation, delta));
+            };
+            applyRot("neck", faceState.headYaw * 0.35f, faceState.headPitch * 0.35f, faceState.headRoll * 0.30f);
+            applyRot("head", faceState.headYaw * 0.65f, faceState.headPitch * 0.65f, faceState.headRoll * 0.60f);
+
+            std::unordered_map<std::string, float> expW;
+            float avgBlink = 0.5f * (faceState.blinkLeft + faceState.blinkRight);
+            if (_vrmModel->expressions.count("blinkLeft") && _vrmModel->expressions.count("blinkRight")) {
+                expW["blinkLeft"] = faceState.blinkLeft;
+                expW["blinkRight"] = faceState.blinkRight;
+            } else {
+                expW["blink"] = avgBlink;
+            }
+            expW["aa"] = faceState.mouthOpen;
+            expW["happy"] = faceState.mouthSmile * 0.7f;
+            if (faceState.browRaise > 0.25f) {
+                expW["surprised"] = (faceState.browRaise - 0.25f) * 0.5f;
+            }
+            if (config.manualExpression == VRMCamManualExpressionHappy) expW["happy"] = 1.0f;
+            else if (config.manualExpression == VRMCamManualExpressionSurprised) expW["surprised"] = 1.0f;
+            else if (config.manualExpression == VRMCamManualExpressionBlink) { expW["blink"] = 1.0f; expW["blinkLeft"] = 1.0f; expW["blinkRight"] = 1.0f; }
+            else if (config.manualExpression == VRMCamManualExpressionMouthOpen) expW["aa"] = 0.9f;
+            [_vrmModel applyExpressionWeights:expW];
+        } else if (config.manualExpression != VRMCamManualExpressionAuto) {
+            std::unordered_map<std::string, float> expW;
+            if (config.manualExpression == VRMCamManualExpressionHappy) expW["happy"] = 1.0f;
+            else if (config.manualExpression == VRMCamManualExpressionSurprised) expW["surprised"] = 1.0f;
+            else if (config.manualExpression == VRMCamManualExpressionBlink) { expW["blink"] = 1.0f; expW["blinkLeft"] = 1.0f; expW["blinkRight"] = 1.0f; }
+            else if (config.manualExpression == VRMCamManualExpressionMouthOpen) expW["aa"] = 0.9f;
+            [_vrmModel applyExpressionWeights:expW];
+        }
+
+        [_vrmModel updateWorldMatrices];
+        if (config.enableSpringBone) {
+            [_vrmModel updateSpringBonesWithDeltaTime:dt strength:config.springBoneStrength];
+        }
+    }
+
+    // Optional camera textures for passthrough background
+    CVMetalTextureRef camYRef = NULL, camUVRef = NULL;
+    id<MTLTexture> camYTex = _whiteTex, camUVTex = _whiteTex;
+    if (config.backgroundMode == VRMCamBackgroundModeCameraPassthrough && isNV12 && _textureCache) {
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, sourceBuffer, NULL,
+                                                  MTLPixelFormatR8Unorm, srcW, srcH, 0, &camYRef);
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, sourceBuffer, NULL,
+                                                  MTLPixelFormatRG8Unorm, (srcW + 1) / 2, (srcH + 1) / 2, 1, &camUVRef);
+        if (camYRef) camYTex = CVMetalTextureGetTexture(camYRef);
+        if (camUVRef) camUVTex = CVMetalTextureGetTexture(camUVRef);
+    }
+
+    id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = _renderColorTex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.09, 0.14, 1.0);
+    rpd.depthAttachment.texture = _renderDepthTex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+
+    // 1. Background pass
+    [enc setRenderPipelineState:_bgPipeline];
+    [enc setDepthStencilState:_depthDisabledState];
+    VRMBgUniforms bgu;
+    bgu.solidColor = VRMParseHexColor(config.backgroundColorHex);
+    bgu.mode = (int)config.backgroundMode;
+    if (bgu.mode == VRMCamBackgroundModeCustomImage && !_customBgTex) bgu.mode = VRMCamBackgroundModeSolid;
+    if (bgu.mode == VRMCamBackgroundModeCameraPassthrough && !isNV12) bgu.mode = VRMCamBackgroundModeSolid;
+    bgu.mirrorX = config.mirrorHorizontal ? 1 : 0;
+    bgu.rotateQuarterTurns = rotTurns;
+    bgu.fullRange = isNV12Full ? 1 : 0;
+    [enc setFragmentBytes:&bgu length:sizeof(bgu) atIndex:0];
+    [enc setFragmentTexture:(_customBgTex ?: _whiteTex) atIndex:0];
+    [enc setFragmentTexture:camYTex atIndex:1];
+    [enc setFragmentTexture:camUVTex atIndex:2];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+    // 2. 3D Avatar pass
+    float aspect = (float)renW / (float)renH;
+    simd_float4x4 proj = VRMPerspective(38.0f * (float)M_PI / 180.0f, aspect, 0.05f, 30.0f);
+
+    float scaleFactor = std::max(0.5f, std::min(1.8f, config.modelScale));
+    float dist = std::max(0.45f, std::min(3.5f, config.cameraDistance / scaleFactor));
+    float xOff = config.cameraOffsetX;
+    float yOff = config.cameraHeightOffset;
+    float yawRad = config.modelYawOffset * (float)M_PI / 180.0f;
+
+    if (_vrmModel) {
+        simd_float3 headRaw = _vrmModel.headRestWorldPosition;
+        // VRM 0.x faces -Z, VRM 1.0 faces +Z; flip model 180 deg for VRM 0.x so camera always sits at +Z
+        float baseFaceFlip = _vrmModel.isVRM1 ? 0.0f : (float)M_PI;
+        simd_float4x4 rootRot = simd_matrix4x4(simd_quaternion(baseFaceFlip + yawRad, simd_make_float3(0, 1, 0)));
+        simd_float4 headRot4 = simd_mul(rootRot, simd_make_float4(headRaw, 1.0f));
+        simd_float3 head = simd_make_float3(headRot4.x, headRot4.y, headRot4.z);
+        simd_float3 target = simd_make_float3(head.x + xOff, head.y - 0.08f + yOff, head.z);
+        simd_float3 eye = simd_make_float3(head.x + xOff, head.y - 0.04f + yOff, head.z + dist * 0.72f);
+        simd_float4x4 view = VRMLookAt(eye, target, simd_make_float3(0, 1, 0));
+        simd_float4x4 viewProj = simd_mul(proj, view);
+
+        // Pre-upload all skin palettes into dedicated slices so multi-skin VRM draws never overwrite each other
+        size_t skinCount = std::max<size_t>(1, _vrmModel->skins.size());
+        size_t neededJointBytes = skinCount * (size_t)kMaxJoints * sizeof(simd_float4x4);
+        if (!_jointBuffer || _jointBuffer.length < neededJointBytes) {
+            _jointBuffer = [_device newBufferWithLength:neededJointBytes options:MTLResourceStorageModeShared];
+        }
+        uint8_t *jointBase = (uint8_t *)_jointBuffer.contents;
+        for (size_t sIdx = 0; sIdx < _vrmModel->skins.size(); sIdx++) {
+            const VRMSkin &skin = _vrmModel->skins[sIdx];
+            std::fill(_jointMatrices.begin(), _jointMatrices.end(), matrix_identity_float4x4);
+            size_t jCnt = std::min<size_t>(skin.joints.size(), kMaxJoints);
+            for (size_t j = 0; j < jCnt; j++) {
+                int jNode = skin.joints[j];
+                if (jNode >= 0 && jNode < (int)_vrmModel->nodes.size()) {
+                    _jointMatrices[j] = simd_mul(_vrmModel->nodes[jNode].worldMatrix, skin.inverseBindMatrices[j]);
+                }
+            }
+            memcpy(jointBase + sIdx * (size_t)kMaxJoints * sizeof(simd_float4x4),
+                   _jointMatrices.data(),
+                   (size_t)kMaxJoints * sizeof(simd_float4x4));
+        }
+
+        struct DrawItem {
+            int primIndex;
+            simd_float4x4 modelMat;
+            BOOL useSkin;
+            NSUInteger skinOffset;
+            float viewDepth;
+        };
+        std::vector<DrawItem> opaqueItems;
+        std::vector<DrawItem> blendItems;
+
+        for (size_t nIdx = 0; nIdx < _vrmModel->nodes.size(); nIdx++) {
+            const VRMNode &node = _vrmModel->nodes[nIdx];
+            if (node.meshIndex < 0) continue;
+            auto pIt = _vrmModel->meshToPrimitiveIndices.find(node.meshIndex);
+            if (pIt == _vrmModel->meshToPrimitiveIndices.end()) continue;
+
+            BOOL useSkin = (node.skinIndex >= 0 && node.skinIndex < (int)_vrmModel->skins.size());
+            NSUInteger skinOffset = useSkin ? ((NSUInteger)node.skinIndex * (NSUInteger)kMaxJoints * sizeof(simd_float4x4)) : 0;
+            simd_float4x4 modelMat = useSkin ? rootRot : simd_mul(rootRot, node.worldMatrix);
+
+            for (int pIdx : pIt->second) {
+                const VRMPrimitive &prim = _vrmModel->primitives[pIdx];
+                if (!prim.vertexBuffer || !prim.indexBuffer || prim.indices.empty()) continue;
+                int aMode = 0;
+                if (prim.materialIndex >= 0 && prim.materialIndex < (int)_vrmModel->materials.size()) {
+                    aMode = _vrmModel->materials[prim.materialIndex].alphaMode;
+                }
+                simd_float4 wCenter = simd_mul(modelMat, simd_make_float4(prim.localCenter, 1.0f));
+                simd_float4 vCenter = simd_mul(view, wCenter);
+                DrawItem item = { pIdx, modelMat, useSkin, skinOffset, vCenter.z };
+                if (aMode == 2) blendItems.push_back(item);
+                else opaqueItems.push_back(item);
+            }
+        }
+        // Sort transparent items back-to-front (more negative view Z is farther from camera)
+        std::sort(blendItems.begin(), blendItems.end(), [](const DrawItem &a, const DrawItem &b) {
+            return a.viewDepth < b.viewDepth;
+        });
+
+        for (int pass = 0; pass < 2; pass++) {
+            BOOL isBlendPass = (pass == 1);
+            const auto &list = isBlendPass ? blendItems : opaqueItems;
+            [enc setRenderPipelineState:(isBlendPass ? _blendPipeline : _opaquePipeline)];
+            [enc setDepthStencilState:(isBlendPass ? _depthReadOnlyState : _depthWriteState)];
+
+            for (const auto &item : list) {
+                const VRMPrimitive &prim = _vrmModel->primitives[item.primIndex];
+                VRMMaterial mat;
+                if (prim.materialIndex >= 0 && prim.materialIndex < (int)_vrmModel->materials.size()) {
+                    mat = _vrmModel->materials[prim.materialIndex];
+                }
+                [enc setCullMode:(mat.doubleSided ? MTLCullModeNone : MTLCullModeBack)];
+
+                VRMFrameUniforms fu;
+                fu.viewProj = viewProj;
+                fu.modelMatrix = item.modelMat;
+                fu.lightDir = simd_make_float4(0.35f, 0.75f, 0.85f, 0.0f);
+                fu.cameraPos = simd_make_float4(eye.x, eye.y, eye.z, 1.0f);
+                fu.baseColor = mat.baseColorFactor;
+                fu.shadeColor = mat.shadeColorFactor;
+                fu.alphaCutoff = mat.alphaCutoff;
+                fu.useSkinning = item.useSkin ? 1 : 0;
+                fu.alphaMode = mat.alphaMode;
+                fu.pad = 0;
+
+                id<MTLTexture> tex = _whiteTex;
+                if (mat.baseColorTextureIndex >= 0 && mat.baseColorTextureIndex < (int)_vrmModel.textures.count) {
+                    tex = _vrmModel.textures[mat.baseColorTextureIndex];
+                }
+
+                [enc setVertexBuffer:prim.vertexBuffer offset:0 atIndex:0];
+                [enc setVertexBytes:&fu length:sizeof(fu) atIndex:1];
+                [enc setVertexBuffer:_jointBuffer offset:item.skinOffset atIndex:2];
+                [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:1];
+                [enc setFragmentTexture:tex atIndex:0];
+
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                indexCount:prim.indices.size()
+                                 indexType:MTLIndexTypeUInt32
+                               indexBuffer:prim.indexBuffer
+                         indexBufferOffset:0];
+            }
+        }
+    } else if (_fallbackHeadVB && _fallbackHeadIB) {
+        // Fallback procedural 3D test head (works immediately even before importing a .vrm)
+        simd_float3 eye = simd_make_float3(0.0f, 0.05f + yOff, dist * 0.75f);
+        simd_float4x4 view = VRMLookAt(eye, simd_make_float3(0.0f, 0.02f + yOff, 0.0f), simd_make_float3(0, 1, 0));
+        simd_float4x4 viewProj = simd_mul(proj, view);
+        float yaw = config.enableFaceTracking ? faceState.headYaw : sinf((float)now * 1.2f) * 0.25f;
+        float pitch = config.enableFaceTracking ? faceState.headPitch : 0.0f;
+        float roll = config.enableFaceTracking ? faceState.headRoll : 0.0f;
+        simd_quatf q = simd_mul(simd_quaternion(yaw + yawRad, simd_make_float3(0, 1, 0)),
+                                simd_mul(simd_quaternion(pitch, simd_make_float3(1, 0, 0)),
+                                         simd_quaternion(roll, simd_make_float3(0, 0, 1))));
+        simd_float4x4 modelMat = simd_matrix4x4(q);
+
+        [enc setRenderPipelineState:_opaquePipeline];
+        [enc setDepthStencilState:_depthWriteState];
+        [enc setCullMode:MTLCullModeNone];
+
+        VRMFrameUniforms fu;
+        fu.viewProj = viewProj;
+        fu.modelMatrix = modelMat;
+        fu.lightDir = simd_make_float4(0.4f, 0.8f, 0.8f, 0.0f);
+        fu.cameraPos = simd_make_float4(eye.x, eye.y, eye.z, 1.0f);
+        fu.baseColor = simd_make_float4(0.95f, 0.85f, 0.82f, 1.0f);
+        fu.shadeColor = simd_make_float4(0.80f, 0.68f, 0.72f, 1.0f);
+        fu.alphaCutoff = 0.5f;
+        fu.useSkinning = 0;
+        fu.alphaMode = 0;
+        fu.pad = 0;
+
+        [enc setVertexBuffer:_fallbackHeadVB offset:0 atIndex:0];
+        [enc setVertexBytes:&fu length:sizeof(fu) atIndex:1];
+        [enc setVertexBuffer:_jointBuffer offset:0 atIndex:2];
+        [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:1];
+        [enc setFragmentTexture:_whiteTex atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_fallbackHeadIndexCount indexType:MTLIndexTypeUInt32 indexBuffer:_fallbackHeadIB indexBufferOffset:0];
+
+        fu.baseColor = simd_make_float4(0.18f, 0.24f, 0.38f, 1.0f);
+        fu.shadeColor = simd_make_float4(0.10f, 0.14f, 0.25f, 1.0f);
+        [enc setVertexBuffer:_fallbackEyesVB offset:0 atIndex:0];
+        [enc setVertexBytes:&fu length:sizeof(fu) atIndex:1];
+        [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:1];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_fallbackEyesIndexCount indexType:MTLIndexTypeUInt32 indexBuffer:_fallbackEyesIB indexBufferOffset:0];
+    }
+
+    [enc endEncoding];
+
+    // 3. Convert BGRA render target -> output CVPixelBuffer (NV12 or BGRA)
+    CVMetalTextureRef outYRef = NULL, outUVRef = NULL, outBGRARef = NULL;
+    if (isNV12 && _nv12YPipeline && _nv12UVPipeline && _textureCache) {
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, outBuf, NULL,
+                                                  MTLPixelFormatR8Unorm, srcW, srcH, 0, &outYRef);
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, outBuf, NULL,
+                                                  MTLPixelFormatRG8Unorm, (srcW + 1) / 2, (srcH + 1) / 2, 1, &outUVRef);
+        if (outYRef && outUVRef) {
+            VRMConvUniforms cu = { (int)srcW, (int)srcH, isNV12Full ? 1 : 0, rotTurns, config.mirrorHorizontal ? 1 : 0, 0, 0, 0 };
+            id<MTLComputeCommandEncoder> cenc = [cmd computeCommandEncoder];
+
+            [cenc setComputePipelineState:_nv12YPipeline];
+            [cenc setTexture:_renderColorTex atIndex:0];
+            [cenc setTexture:CVMetalTextureGetTexture(outYRef) atIndex:1];
+            [cenc setBytes:&cu length:sizeof(cu) atIndex:0];
+            MTLSize tg = MTLSizeMake(16, 16, 1);
+            MTLSize gridY = MTLSizeMake((srcW + 15) / 16, (srcH + 15) / 16, 1);
+            [cenc dispatchThreadgroups:gridY threadsPerThreadgroup:tg];
+
+            [cenc setComputePipelineState:_nv12UVPipeline];
+            [cenc setTexture:_renderColorTex atIndex:0];
+            [cenc setTexture:CVMetalTextureGetTexture(outUVRef) atIndex:1];
+            [cenc setBytes:&cu length:sizeof(cu) atIndex:0];
+            MTLSize gridUV = MTLSizeMake(((srcW + 1) / 2 + 15) / 16, ((srcH + 1) / 2 + 15) / 16, 1);
+            [cenc dispatchThreadgroups:gridUV threadsPerThreadgroup:tg];
+
+            [cenc endEncoding];
+        }
+    } else if (srcFmt == kCVPixelFormatType_32BGRA && _textureCache) {
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache, outBuf, NULL,
+                                                  MTLPixelFormatBGRA8Unorm, srcW, srcH, 0, &outBGRARef);
+        if (outBGRARef) {
+            id<MTLTexture> dstTex = CVMetalTextureGetTexture(outBGRARef);
+            size_t copyW = std::min<size_t>(_renderColorTex.width, dstTex.width);
+            size_t copyH = std::min<size_t>(_renderColorTex.height, dstTex.height);
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit copyFromTexture:_renderColorTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(copyW, copyH, 1)
+                        toTexture:dstTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+        }
+    }
+
+    [cmd commit];
+    [cmd waitUntilCompleted];
+
+    if (camYRef) CFRelease(camYRef);
+    if (camUVRef) CFRelease(camUVRef);
+    if (outYRef) CFRelease(outYRef);
+    if (outUVRef) CFRelease(outUVRef);
+    if (outBGRARef) CFRelease(outBGRARef);
+
+    if (isNV12) {
+        CVBufferSetAttachment(outBuf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(outBuf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(outBuf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    }
+
+    return outBuf;
+}
+
+@end

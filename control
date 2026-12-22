@@ -1,0 +1,9 @@
+Package: com.axs.vrmcam
+Name: VRMCam
+Version: 1.1.0
+Architecture: iphoneos-arm64
+Description: Native Metal 3D VRM avatar virtual camera effect with Vision face tracking and Settings VRM importer.
+Maintainer: axs
+Author: axs
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), preferenceloader (>= 2.2.3)
