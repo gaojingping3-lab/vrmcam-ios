@@ -1,0 +1,40 @@
+name: Build Rootless DEB
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install prebuilt ldid
+        run: |
+          curl -fL -o /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64
+          sudo install -m 755 /tmp/ldid /usr/local/bin/ldid
+          ldid -h || true
+
+      - name: Install Theos and iOS 16.5 SDK
+        run: |
+          git clone --recursive --depth=1 https://github.com/theos/theos.git ~/theos
+          mkdir -p ~/theos/sdks
+          curl -fL -o /tmp/iPhoneOS16.5.sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C ~/theos/sdks
+
+      - name: Build rootless .deb package
+        env:
+          THEOS: /Users/runner/theos
+          THEOS_PACKAGE_SCHEME: rootless
+          THEOS_PACKAGE_COMPRESSOR: gzip
+        run: |
+          make package FINALPACKAGE=1
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VRMCam-rootless-deb
+          path: packages/*.deb
