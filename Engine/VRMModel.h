@@ -15,16 +15,21 @@ struct VRMVertex {
     simd_float4 weights;
 };
 
+struct VRMSparseDelta {
+    uint32_t vertexIndex;
+    simd_float3 posDelta;
+};
+
 struct VRMMorphTarget {
-    std::vector<simd_float3> positionDeltas;
-    std::vector<simd_float3> normalDeltas;
+    std::vector<VRMSparseDelta> sparsePositions;
 };
 
 struct VRMPrimitive {
     std::vector<VRMVertex> baseVertices;
-    std::vector<VRMVertex> workingVertices;
     std::vector<uint32_t> indices;
     std::vector<VRMMorphTarget> morphTargets;
+    std::vector<uint32_t> morphAffectedVertices;
+    std::vector<float> lastMorphWeights;
     simd_float3 localCenter = simd_make_float3(0, 0, 0);
     int materialIndex = -1;
     int meshIndex = -1;

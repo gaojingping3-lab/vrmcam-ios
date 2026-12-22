@@ -7,6 +7,7 @@
 #import <vector>
 #import <unordered_map>
 #import <cmath>
+#import <os/lock.h>
 
 static const int kMaxJoints = 256;
 
@@ -354,6 +355,9 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     OSType _poolFormat;
     CFAbsoluteTime _lastRenderTime;
     std::vector<simd_float4x4> _jointMatrices;
+    dispatch_semaphore_t _inFlightSem;
+    os_unfair_lock _latestLock;
+    CVPixelBufferRef _latestCompletedBuf;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
@@ -396,6 +400,9 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         _jointMatrices.resize(kMaxJoints, matrix_identity_float4x4);
         _loadedModelDisplayName = @"内置测试3D头模";
         _lastRenderTime = CFAbsoluteTimeGetCurrent();
+        _inFlightSem = dispatch_semaphore_create(1);
+        _latestLock = OS_UNFAIR_LOCK_INIT;
+        _latestCompletedBuf = NULL;
 
         if (_device) {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, _device, NULL, &_textureCache);
@@ -407,6 +414,7 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
 }
 
 - (void)dealloc {
+    if (_latestCompletedBuf) CVPixelBufferRelease(_latestCompletedBuf);
     if (_nv12Pool) CVPixelBufferPoolRelease(_nv12Pool);
     if (_textureCache) CFRelease(_textureCache);
 }
@@ -608,6 +616,24 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         return NULL;
     }
 
+    // Single-in-flight async double-buffer gate: prevents CPU/GPU race on shared Metal buffers
+    BOOL hasWarmFrame = NO;
+    os_unfair_lock_lock(&_latestLock);
+    hasWarmFrame = (_latestCompletedBuf != NULL &&
+                    CVPixelBufferGetWidth(_latestCompletedBuf) == srcW &&
+                    CVPixelBufferGetHeight(_latestCompletedBuf) == srcH &&
+                    CVPixelBufferGetPixelFormatType(_latestCompletedBuf) == srcFmt);
+    if (hasWarmFrame && dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_NOW) != 0) {
+        CVPixelBufferRef fastRes = CVPixelBufferRetain(_latestCompletedBuf);
+        os_unfair_lock_unlock(&_latestLock);
+        return fastRes;
+    }
+    os_unfair_lock_unlock(&_latestLock);
+
+    if (!hasWarmFrame) {
+        dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    }
+
     // Determine portrait render size (render upright, then rotate into sensor buffer if landscape)
     int rotTurns = 0;
     int overrideVal = (int)lroundf(config.rotationOverride);
@@ -620,19 +646,23 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
 
     size_t renW = (rotTurns == 1 || rotTurns == 3) ? srcH : srcW;
     size_t renH = (rotTurns == 1 || rotTurns == 3) ? srcW : srcH;
-    // Cap internal render resolution to 720p portrait for smooth 30fps
-    if (renW > 720 || renH > 1280) {
-        float sc = std::min(720.0f / (float)renW, 1280.0f / (float)renH);
+    // Cap internal render resolution to 540x960 for silky 30fps on video calls
+    if (renW > 540 || renH > 960) {
+        float sc = std::min(540.0f / (float)renW, 960.0f / (float)renH);
         renW = std::max<size_t>(2, ((size_t)(renW * sc)) & ~1ULL);
         renH = std::max<size_t>(2, ((size_t)(renH * sc)) & ~1ULL);
     }
 
     [self ensureRenderTargetsForWidth:renW height:renH];
     [self ensureOutputPoolForWidth:srcW height:srcH format:srcFmt];
-    if (!_nv12Pool) return NULL;
+    if (!_nv12Pool) {
+        dispatch_semaphore_signal(_inFlightSem);
+        return NULL;
+    }
 
     CVPixelBufferRef outBuf = NULL;
     if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _nv12Pool, &outBuf) != kCVReturnSuccess || !outBuf) {
+        dispatch_semaphore_signal(_inFlightSem);
         return NULL;
     }
 
@@ -775,7 +805,7 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     float aspect = (float)renW / (float)renH;
     simd_float4x4 proj = VRMPerspective(38.0f * (float)M_PI / 180.0f, aspect, 0.05f, 30.0f);
 
-    float scaleFactor = std::max(0.5f, std::min(1.8f, config.modelScale));
+    float scaleFactor = std::max(0.4f, std::min(2.2f, config.modelScale));
     float dist = std::max(0.45f, std::min(3.5f, config.cameraDistance / scaleFactor));
     float xOff = config.cameraOffsetX;
     float yOff = config.cameraHeightOffset;
@@ -987,22 +1017,59 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         }
     }
 
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    if (camYRef) CFRelease(camYRef);
-    if (camUVRef) CFRelease(camUVRef);
-    if (outYRef) CFRelease(outYRef);
-    if (outUVRef) CFRelease(outUVRef);
-    if (outBGRARef) CFRelease(outBGRARef);
-
     if (isNV12) {
         CVBufferSetAttachment(outBuf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(outBuf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(outBuf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     }
 
-    return outBuf;
+    // Async double-buffered submission: don't stall Douyin's camera thread once warmed up
+    if (hasWarmFrame) {
+        CVPixelBufferRetain(outBuf);
+        __weak typeof(self) weakSelf = self;
+        dispatch_semaphore_t sem = _inFlightSem;
+        [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+            if (camYRef) CFRelease(camYRef);
+            if (camUVRef) CFRelease(camUVRef);
+            if (outYRef) CFRelease(outYRef);
+            if (outUVRef) CFRelease(outUVRef);
+            if (outBGRARef) CFRelease(outBGRARef);
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) {
+                os_unfair_lock_lock(&strongSelf->_latestLock);
+                if (strongSelf->_latestCompletedBuf) CVPixelBufferRelease(strongSelf->_latestCompletedBuf);
+                strongSelf->_latestCompletedBuf = outBuf; // transfers retained ownership
+                os_unfair_lock_unlock(&strongSelf->_latestLock);
+            } else {
+                CVPixelBufferRelease(outBuf);
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        [cmd commit];
+        CVPixelBufferRelease(outBuf);
+
+        CVPixelBufferRef result = NULL;
+        os_unfair_lock_lock(&_latestLock);
+        if (_latestCompletedBuf) result = CVPixelBufferRetain(_latestCompletedBuf);
+        os_unfair_lock_unlock(&_latestLock);
+        return result;
+    } else {
+        // First warm-up frame (or resolution change): complete synchronously once
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (camYRef) CFRelease(camYRef);
+        if (camUVRef) CFRelease(camUVRef);
+        if (outYRef) CFRelease(outYRef);
+        if (outUVRef) CFRelease(outUVRef);
+        if (outBGRARef) CFRelease(outBGRARef);
+
+        os_unfair_lock_lock(&_latestLock);
+        if (_latestCompletedBuf) CVPixelBufferRelease(_latestCompletedBuf);
+        _latestCompletedBuf = CVPixelBufferRetain(outBuf);
+        os_unfair_lock_unlock(&_latestLock);
+        dispatch_semaphore_signal(_inFlightSem);
+        return outBuf;
+    }
 }
 
 @end

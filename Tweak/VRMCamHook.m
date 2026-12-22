@@ -18,6 +18,8 @@ static os_unfair_lock gRenderLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableSet<NSString *> *gSwizzledDelegateClasses = nil;
 static UIWindow *gOverlayWindow = nil;
 static UIButton *gFloatingButton = nil;
+static UIButton *gAdjustButton = nil;
+static UIWindow *gAdjustWindow = nil;
 static BOOL gNeedsModelReload = YES;
 static atomic_bool gAppInBackground = ATOMIC_VAR_INIT(false);
 
@@ -27,20 +29,29 @@ static CFAbsoluteTime gLastFPSTime = 0;
 static float gCurrentFPS = 0.0f;
 static BOOL gLoggedUnsupportedFmt = NO;
 
+static float VRMCamClamp(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static void VRMCamUpdatePillUI(BOOL enabled, BOOL showPill, BOOL showHUD, float fps) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gOverlayWindow) {
             gOverlayWindow.hidden = !showPill;
-            CGFloat targetW = (enabled && showHUD) ? 88.0 : 56.0;
+            CGFloat targetW = (enabled && showHUD) ? 88.0 : 58.0;
+            CGFloat targetH = enabled ? 68.0 : 32.0;
             CGRect f = gOverlayWindow.frame;
-            if (fabs(f.size.width - targetW) > 1.0) {
+            if (fabs(f.size.width - targetW) > 1.0 || fabs(f.size.height - targetH) > 1.0) {
                 f.size.width = targetW;
+                f.size.height = targetH;
                 CGRect screen = UIScreen.mainScreen.bounds;
                 if (CGRectGetMaxX(f) > screen.size.width - 8.0) {
                     f.origin.x = screen.size.width - targetW - 8.0;
                 }
                 gOverlayWindow.frame = f;
                 gFloatingButton.frame = CGRectMake(0, 0, targetW, 32.0);
+                if (gAdjustButton) {
+                    gAdjustButton.frame = CGRectMake(0, 36.0, targetW, 30.0);
+                }
             }
         }
         if (gFloatingButton) {
@@ -51,6 +62,9 @@ static void VRMCamUpdatePillUI(BOOL enabled, BOOL showPill, BOOL showHUD, float 
             gFloatingButton.backgroundColor = enabled
                 ? [UIColor colorWithRed:0.18 green:0.75 blue:0.48 alpha:0.88]
                 : [UIColor colorWithWhite:0.12 alpha:0.75];
+        }
+        if (gAdjustButton) {
+            gAdjustButton.hidden = !enabled;
         }
     });
 }
@@ -102,7 +116,6 @@ static CMSampleBufferRef VRMCamProcessSampleBuffer(CMSampleBufferRef sampleBuffe
         return NULL;
     }
 
-    // Respect front-camera-only guard so rear camera (QR scan / filming) remains untouched
     if (cfg.onlyFrontCamera && VRMCamIsRearCameraConnection(connection)) {
         return NULL;
     }
@@ -155,7 +168,6 @@ static CMSampleBufferRef VRMCamProcessSampleBuffer(CMSampleBufferRef sampleBuffe
 
     if (!rendered) return NULL;
 
-    // Update rolling FPS & runtime status once per second
     gFrameCount++;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (gLastFPSTime == 0) gLastFPSTime = now;
@@ -261,10 +273,17 @@ static void VRMCamSwizzledSetSampleBufferDelegate(id self, SEL _cmd, id delegate
     }
 }
 
-@interface VRMCamOverlayHelper : NSObject
+// Floating pill + direct on-screen drag & pinch-to-zoom controller
+@interface VRMCamOverlayHelper : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, assign) float pinchStartScale;
 + (instancetype)shared;
 - (void)toggleEnabled;
-- (void)handlePan:(UIPanGestureRecognizer *)pan;
+- (void)toggleAdjustMode;
+- (void)finishAdjustMode;
+- (void)resetAdjustPose;
+- (void)handlePillPan:(UIPanGestureRecognizer *)pan;
+- (void)handleStagePan:(UIPanGestureRecognizer *)pan;
+- (void)handleStagePinch:(UIPinchGestureRecognizer *)pinch;
 @end
 
 @implementation VRMCamOverlayHelper
@@ -276,6 +295,10 @@ static void VRMCamSwizzledSetSampleBufferDelegate(id self, SEL _cmd, id delegate
     return inst;
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
+    return YES;
+}
+
 - (void)toggleEnabled {
     os_unfair_lock_lock(&gStateLock);
     if (!gConfig) gConfig = [VRMCamConfig loadFromDisk];
@@ -284,11 +307,143 @@ static void VRMCamSwizzledSetSampleBufferDelegate(id self, SEL _cmd, id delegate
     gNeedsModelReload = YES;
     os_unfair_lock_unlock(&gStateLock);
 
+    if (!copyCfg.enabled && gAdjustWindow) {
+        gAdjustWindow.hidden = YES;
+    }
     [copyCfg saveToDiskAndNotify:NO];
     VRMCamUpdatePillUI(copyCfg.enabled, copyCfg.showFloatingToggle, copyCfg.showStatusHUD, gCurrentFPS);
 }
 
-- (void)handlePan:(UIPanGestureRecognizer *)pan {
+- (void)ensureAdjustWindow {
+    if (gAdjustWindow || !gOverlayWindow.windowScene) return;
+    UIWindowScene *scene = gOverlayWindow.windowScene;
+    CGRect bounds = scene.coordinateSpace.bounds;
+
+    UIWindow *aw = [[UIWindow alloc] initWithWindowScene:scene];
+    aw.frame = bounds;
+    aw.windowLevel = UIWindowLevelAlert + 40.0;
+    aw.backgroundColor = [UIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:0.06];
+
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view.backgroundColor = UIColor.clearColor;
+    vc.view.layer.borderWidth = 2.0;
+    vc.view.layer.borderColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.98 alpha:0.75].CGColor;
+
+    // Top instruction + Done/Reset bar
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(14.0, 58.0, bounds.size.width - 28.0, 44.0)];
+    bar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.82];
+    bar.layer.cornerRadius = 22.0;
+
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 0, bar.bounds.size.width - 134.0, 44.0)];
+    hint.text = @"单指拖动位置 · 双指捏合缩放";
+    hint.textColor = UIColor.whiteColor;
+    hint.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    [bar addSubview:hint];
+
+    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    resetBtn.frame = CGRectMake(bar.bounds.size.width - 118.0, 7.0, 50.0, 30.0);
+    resetBtn.layer.cornerRadius = 15.0;
+    resetBtn.backgroundColor = [UIColor colorWithWhite:0.30 alpha:0.9];
+    resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    [resetBtn setTitle:@"重置" forState:UIControlStateNormal];
+    [resetBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [resetBtn addTarget:self action:@selector(resetAdjustPose) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:resetBtn];
+
+    UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    doneBtn.frame = CGRectMake(bar.bounds.size.width - 62.0, 7.0, 54.0, 30.0);
+    doneBtn.layer.cornerRadius = 15.0;
+    doneBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.75 blue:0.48 alpha:0.95];
+    doneBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    [doneBtn setTitle:@"完成" forState:UIControlStateNormal];
+    [doneBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [doneBtn addTarget:self action:@selector(finishAdjustMode) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:doneBtn];
+
+    [vc.view addSubview:bar];
+
+    UIPanGestureRecognizer *stagePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleStagePan:)];
+    stagePan.maximumNumberOfTouches = 2;
+    stagePan.delegate = self;
+    [vc.view addGestureRecognizer:stagePan];
+
+    UIPinchGestureRecognizer *stagePinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handleStagePinch:)];
+    stagePinch.delegate = self;
+    [vc.view addGestureRecognizer:stagePinch];
+
+    aw.rootViewController = vc;
+    aw.hidden = YES;
+    gAdjustWindow = aw;
+}
+
+- (void)toggleAdjustMode {
+    [self ensureAdjustWindow];
+    if (!gAdjustWindow) return;
+    if (gAdjustWindow.hidden) {
+        gAdjustWindow.hidden = NO;
+        [gAdjustButton setTitle:@"锁定" forState:UIControlStateNormal];
+        gAdjustButton.backgroundColor = [UIColor colorWithRed:0.18 green:0.56 blue:0.96 alpha:0.92];
+    } else {
+        [self finishAdjustMode];
+    }
+}
+
+- (void)finishAdjustMode {
+    if (gAdjustWindow) gAdjustWindow.hidden = YES;
+    if (gAdjustButton) {
+        [gAdjustButton setTitle:@"调位" forState:UIControlStateNormal];
+        gAdjustButton.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.78];
+    }
+    os_unfair_lock_lock(&gStateLock);
+    VRMCamConfig *copyCfg = gConfig;
+    os_unfair_lock_unlock(&gStateLock);
+    if (copyCfg) [copyCfg saveToDiskAndNotify:NO];
+}
+
+- (void)resetAdjustPose {
+    os_unfair_lock_lock(&gStateLock);
+    if (!gConfig) gConfig = [VRMCamConfig loadFromDisk];
+    gConfig.modelScale = 1.0f;
+    gConfig.cameraOffsetX = 0.0f;
+    gConfig.cameraHeightOffset = 0.0f;
+    VRMCamConfig *copyCfg = gConfig;
+    os_unfair_lock_unlock(&gStateLock);
+    [copyCfg saveToDiskAndNotify:NO];
+}
+
+- (void)handleStagePan:(UIPanGestureRecognizer *)pan {
+    if (!gAdjustWindow) return;
+    CGPoint delta = [pan translationInView:gAdjustWindow];
+    [pan setTranslation:CGPointZero inView:gAdjustWindow];
+
+    CGSize sz = gAdjustWindow.bounds.size;
+    if (sz.width < 1.0 || sz.height < 1.0) return;
+
+    os_unfair_lock_lock(&gStateLock);
+    if (!gConfig) gConfig = [VRMCamConfig loadFromDisk];
+    float scaleDiv = MAX(0.4f, gConfig.modelScale);
+    float sens = 0.95f / scaleDiv;
+    float dx = (float)(delta.x / sz.width) * sens;
+    float dy = (float)(delta.y / sz.height) * sens * (float)(sz.height / sz.width);
+    if (gConfig.mirrorHorizontal) dx = -dx;
+    gConfig.cameraOffsetX = VRMCamClamp(gConfig.cameraOffsetX - dx, -0.8f, 0.8f);
+    gConfig.cameraHeightOffset = VRMCamClamp(gConfig.cameraHeightOffset + dy, -0.8f, 0.8f);
+    os_unfair_lock_unlock(&gStateLock);
+}
+
+- (void)handleStagePinch:(UIPinchGestureRecognizer *)pinch {
+    os_unfair_lock_lock(&gStateLock);
+    if (!gConfig) gConfig = [VRMCamConfig loadFromDisk];
+    if (pinch.state == UIGestureRecognizerStateBegan) {
+        self.pinchStartScale = gConfig.modelScale;
+    } else if (pinch.state == UIGestureRecognizerStateChanged) {
+        float nextScale = self.pinchStartScale * (float)pinch.scale;
+        gConfig.modelScale = VRMCamClamp(nextScale, 0.4f, 2.2f);
+    }
+    os_unfair_lock_unlock(&gStateLock);
+}
+
+- (void)handlePillPan:(UIPanGestureRecognizer *)pan {
     if (!gOverlayWindow) return;
     CGPoint delta = [pan translationInView:gOverlayWindow.superview];
     CGRect f = gOverlayWindow.frame;
@@ -324,30 +479,43 @@ static void VRMCamSetupFloatingToggle(void) {
 
         CGRect bounds = activeScene.coordinateSpace.bounds;
         UIWindow *win = [[UIWindow alloc] initWithWindowScene:activeScene];
-        win.frame = CGRectMake(bounds.size.width - 68.0, 128.0, 56.0, 32.0);
+        win.frame = CGRectMake(bounds.size.width - 70.0, 128.0, 58.0, 68.0);
         win.windowLevel = UIWindowLevelAlert + 50.0;
         win.backgroundColor = UIColor.clearColor;
         win.rootViewController = [[UIViewController alloc] init];
         win.rootViewController.view.backgroundColor = UIColor.clearColor;
 
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.frame = CGRectMake(0, 0, 56.0, 32.0);
+        btn.frame = CGRectMake(0, 0, 58.0, 32.0);
         btn.layer.cornerRadius = 16.0;
         btn.layer.borderWidth = 1.0;
         btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
-        btn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
         [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [btn addTarget:[VRMCamOverlayHelper shared] action:@selector(toggleEnabled) forControlEvents:UIControlEventTouchUpInside];
 
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VRMCamOverlayHelper shared] action:@selector(handlePan:)];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VRMCamOverlayHelper shared] action:@selector(handlePillPan:)];
         [btn addGestureRecognizer:pan];
 
+        UIButton *adj = [UIButton buttonWithType:UIButtonTypeCustom];
+        adj.frame = CGRectMake(0, 36.0, 58.0, 30.0);
+        adj.layer.cornerRadius = 15.0;
+        adj.layer.borderWidth = 1.0;
+        adj.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.30].CGColor;
+        adj.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.78];
+        adj.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
+        [adj setTitle:@"调位" forState:UIControlStateNormal];
+        [adj setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        [adj addTarget:[VRMCamOverlayHelper shared] action:@selector(toggleAdjustMode) forControlEvents:UIControlEventTouchUpInside];
+
         [win.rootViewController.view addSubview:btn];
+        [win.rootViewController.view addSubview:adj];
         gFloatingButton = btn;
+        gAdjustButton = adj;
         gOverlayWindow = win;
         BOOL on = gConfig ? gConfig.enabled : NO;
         BOOL show = gConfig ? gConfig.showFloatingToggle : YES;
-        BOOL hud = gConfig ? gConfig.showStatusHUD : NO;
+        BOOL hud = gConfig ? gConfig.showStatusHUD : YES;
         VRMCamUpdatePillUI(on, show, hud, 0.0f);
     });
 }

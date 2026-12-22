@@ -257,7 +257,7 @@ static float VRMCamClampFloat(float val, float lo, float hi) {
         _enabled = NO;
         _onlyFrontCamera = YES;
         _showFloatingToggle = YES;
-        _showStatusHUD = NO;
+        _showStatusHUD = YES;
         _mirrorHorizontal = NO;
         _enableFaceTracking = YES;
         _enableSpringBone = YES;
@@ -321,10 +321,10 @@ static float VRMCamClampFloat(float val, float lo, float hi) {
         NSString *safe = [self sanitizeModelFilename:dict[@"selectedModelName"]];
         cfg.selectedModelName = safe ?: @"";
     }
-    if (dict[@"modelScale"] != nil) cfg.modelScale = VRMCamClampFloat([dict[@"modelScale"] floatValue], 0.5f, 1.8f);
+    if (dict[@"modelScale"] != nil) cfg.modelScale = VRMCamClampFloat([dict[@"modelScale"] floatValue], 0.4f, 2.2f);
     if (dict[@"cameraDistance"] != nil) cfg.cameraDistance = VRMCamClampFloat([dict[@"cameraDistance"] floatValue], 0.6f, 2.6f);
-    if (dict[@"cameraOffsetX"] != nil) cfg.cameraOffsetX = VRMCamClampFloat([dict[@"cameraOffsetX"] floatValue], -0.4f, 0.4f);
-    if (dict[@"cameraHeightOffset"] != nil) cfg.cameraHeightOffset = VRMCamClampFloat([dict[@"cameraHeightOffset"] floatValue], -0.45f, 0.45f);
+    if (dict[@"cameraOffsetX"] != nil) cfg.cameraOffsetX = VRMCamClampFloat([dict[@"cameraOffsetX"] floatValue], -0.8f, 0.8f);
+    if (dict[@"cameraHeightOffset"] != nil) cfg.cameraHeightOffset = VRMCamClampFloat([dict[@"cameraHeightOffset"] floatValue], -0.8f, 0.8f);
     if (dict[@"modelYawOffset"] != nil) cfg.modelYawOffset = VRMCamClampFloat([dict[@"modelYawOffset"] floatValue], -45.0f, 45.0f);
     if (dict[@"rotationOverride"] != nil) cfg.rotationOverride = VRMCamClampFloat([dict[@"rotationOverride"] floatValue], 0.0f, 4.0f);
     if (dict[@"blinkSensitivity"] != nil) cfg.blinkSensitivity = VRMCamClampFloat([dict[@"blinkSensitivity"] floatValue], 0.5f, 2.0f);
