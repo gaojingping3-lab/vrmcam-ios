@@ -925,7 +925,6 @@ static std::string VRMNormalizeExpressionName(NSString *rawName) {
                 simd_float3 axis = simd_cross(a, b);
                 if (simd_length(axis) > 1e-5f) {
                     float angle = std::min(acosf(dot) * sMul, 0.55f);
-                    simd_quatf deltaWorld = simd_quaternion(angle, simd_normalize(axis));
                     // Convert world delta into local space approximately
                     simd_float3x3 invParentRot = simd_transpose(simd_matrix(
                         simd_normalize(simd_make_float3(parentWorld.columns[0].x, parentWorld.columns[0].y, parentWorld.columns[0].z)),
