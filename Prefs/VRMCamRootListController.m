@@ -3,6 +3,10 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <sys/stat.h>
 
+@interface PSSpecifier (VRMCamPrivate)
+- (void)setValues:(NSArray *)values titles:(NSArray *)titles;
+@end
+
 @interface VRMCamRootListController ()
 @property (nonatomic, strong) VRMCamConfig *config;
 @end
