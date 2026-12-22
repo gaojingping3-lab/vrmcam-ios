@@ -9,32 +9,29 @@ static inline float vrm_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// One-Euro adaptive filter: rock-solid when still, instant low-latency response when moving
+// 2nd-order critically-damped spring (C1 continuous position + velocity, eliminates 15Hz->30fps stair-stepping)
 typedef struct {
     float value;
-    float deriv;
+    float velocity;
     BOOL initialized;
-} VRMOneEuroChannel;
+} VRMSpringChannel;
 
-static inline float VRMOneEuroAlpha(float cutoff, float dt) {
-    float tau = 1.0f / (2.0f * (float)M_PI * cutoff);
-    return 1.0f / (1.0f + tau / dt);
-}
-
-static float VRMOneEuroUpdate(VRMOneEuroChannel *ch, float x, float dt, float minCutoff, float beta) {
+static float VRMSmoothDamp(VRMSpringChannel *ch, float target, float smoothTime, float dt) {
     if (!ch->initialized) {
-        ch->value = x;
-        ch->deriv = 0.0f;
+        ch->value = target;
+        ch->velocity = 0.0f;
         ch->initialized = YES;
-        return x;
+        return target;
     }
-    float safeDt = vrm_clampf(dt, 0.005f, 0.1f);
-    float dx = (x - ch->value) / safeDt;
-    float aD = VRMOneEuroAlpha(1.8f, safeDt);
-    ch->deriv = ch->deriv + (dx - ch->deriv) * aD;
-    float cutoff = minCutoff + beta * fabsf(ch->deriv);
-    float aX = VRMOneEuroAlpha(cutoff, safeDt);
-    ch->value = ch->value + (x - ch->value) * aX;
+    float safeDt = vrm_clampf(dt, 0.004f, 0.05f);
+    float st = fmaxf(0.01f, smoothTime);
+    float omega = 2.0f / st;
+    float x = omega * safeDt;
+    float expFactor = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+    float change = ch->value - target;
+    float temp = (ch->velocity + omega * change) * safeDt;
+    ch->velocity = (ch->velocity - omega * temp) * expFactor;
+    ch->value = target + (change + temp) * expFactor;
     return ch->value;
 }
 
@@ -63,17 +60,17 @@ static void VRMRegionBounds(VNFaceLandmarkRegion2D *region, float *outW, float *
 }
 
 @interface VRMFaceTracker () {
-    VRMOneEuroChannel _fYaw;
-    VRMOneEuroChannel _fPitch;
-    VRMOneEuroChannel _fRoll;
-    VRMOneEuroChannel _fBlinkL;
-    VRMOneEuroChannel _fBlinkR;
-    VRMOneEuroChannel _fMouthOpen;
-    VRMOneEuroChannel _fMouthRound;
-    VRMOneEuroChannel _fMouthSmile;
-    VRMOneEuroChannel _fBrow;
-    VRMOneEuroChannel _fOffX;
-    VRMOneEuroChannel _fOffY;
+    VRMSpringChannel _fYaw;
+    VRMSpringChannel _fPitch;
+    VRMSpringChannel _fRoll;
+    VRMSpringChannel _fBlinkL;
+    VRMSpringChannel _fBlinkR;
+    VRMSpringChannel _fMouthOpen;
+    VRMSpringChannel _fMouthRound;
+    VRMSpringChannel _fMouthSmile;
+    VRMSpringChannel _fBrow;
+    VRMSpringChannel _fOffX;
+    VRMSpringChannel _fOffY;
     CFAbsoluteTime _lastSmoothTime;
     CVPixelBufferRef _smallLumaBuf;
     size_t _smallW;
@@ -308,24 +305,25 @@ static void VRMRegionBounds(VNFaceLandmarkRegion2D *region, float *outW, float *
         target.hasFace = NO;
     }
 
-    float poseMinCut = lost ? 0.6f : 2.8f;
-    float poseBeta   = lost ? 0.0f : 6.0f;
-    float expMinCut  = lost ? 1.0f : 5.0f;
-    float expBeta    = lost ? 0.0f : 10.0f;
+    float poseTime  = lost ? 0.45f : 0.095f;
+    float blinkTime = lost ? 0.25f : 0.045f;
+    float mouthTime = lost ? 0.25f : 0.055f;
+    float exprTime  = lost ? 0.35f : 0.11f;
+    float leanTime  = lost ? 0.45f : 0.16f;
 
     _smoothedState.hasFace = target.hasFace;
     _smoothedState.confidence = target.confidence;
-    _smoothedState.headYaw = VRMOneEuroUpdate(&_fYaw, target.headYaw, dt, poseMinCut, poseBeta);
-    _smoothedState.headPitch = VRMOneEuroUpdate(&_fPitch, target.headPitch, dt, poseMinCut, poseBeta);
-    _smoothedState.headRoll = VRMOneEuroUpdate(&_fRoll, target.headRoll, dt, poseMinCut, poseBeta);
-    _smoothedState.blinkLeft = VRMOneEuroUpdate(&_fBlinkL, target.blinkLeft, dt, expMinCut, expBeta);
-    _smoothedState.blinkRight = VRMOneEuroUpdate(&_fBlinkR, target.blinkRight, dt, expMinCut, expBeta);
-    _smoothedState.mouthOpen = VRMOneEuroUpdate(&_fMouthOpen, target.mouthOpen, dt, expMinCut, expBeta);
-    _smoothedState.mouthRound = VRMOneEuroUpdate(&_fMouthRound, target.mouthRound, dt, expMinCut, expBeta);
-    _smoothedState.mouthSmile = VRMOneEuroUpdate(&_fMouthSmile, target.mouthSmile, dt, 3.0f, 4.0f);
-    _smoothedState.browRaise = VRMOneEuroUpdate(&_fBrow, target.browRaise, dt, 3.0f, 4.0f);
-    _smoothedState.faceOffsetX = VRMOneEuroUpdate(&_fOffX, target.faceOffsetX, dt, 1.5f, 2.0f);
-    _smoothedState.faceOffsetY = VRMOneEuroUpdate(&_fOffY, target.faceOffsetY, dt, 1.5f, 2.0f);
+    _smoothedState.headYaw = VRMSmoothDamp(&_fYaw, target.headYaw, poseTime, dt);
+    _smoothedState.headPitch = VRMSmoothDamp(&_fPitch, target.headPitch, poseTime, dt);
+    _smoothedState.headRoll = VRMSmoothDamp(&_fRoll, target.headRoll, poseTime, dt);
+    _smoothedState.blinkLeft = VRMSmoothDamp(&_fBlinkL, target.blinkLeft, blinkTime, dt);
+    _smoothedState.blinkRight = VRMSmoothDamp(&_fBlinkR, target.blinkRight, blinkTime, dt);
+    _smoothedState.mouthOpen = VRMSmoothDamp(&_fMouthOpen, target.mouthOpen, mouthTime, dt);
+    _smoothedState.mouthRound = VRMSmoothDamp(&_fMouthRound, target.mouthRound, mouthTime, dt);
+    _smoothedState.mouthSmile = VRMSmoothDamp(&_fMouthSmile, target.mouthSmile, exprTime, dt);
+    _smoothedState.browRaise = VRMSmoothDamp(&_fBrow, target.browRaise, exprTime, dt);
+    _smoothedState.faceOffsetX = VRMSmoothDamp(&_fOffX, target.faceOffsetX, leanTime, dt);
+    _smoothedState.faceOffsetY = VRMSmoothDamp(&_fOffY, target.faceOffsetY, leanTime, dt);
 
     VRMFaceState out = _smoothedState;
     os_unfair_lock_unlock(&_stateLock);

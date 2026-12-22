@@ -358,6 +358,15 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     dispatch_semaphore_t _inFlightSem;
     os_unfair_lock _latestLock;
     CVPixelBufferRef _latestCompletedBuf;
+    // v1.4 smooth quaternion bone crossfade & living action state
+    std::vector<simd_quatf> _prevBoneRots;
+    BOOL _hasPrevBoneRots;
+    std::unordered_map<std::string, float> _smoothedExprs;
+    float _nextBlinkIn;
+    float _blinkTimer;
+    os_unfair_lock _actionLock;
+    NSInteger _activeAction;
+    CFAbsoluteTime _actionStartTime;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
@@ -403,6 +412,12 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         _inFlightSem = dispatch_semaphore_create(1);
         _latestLock = OS_UNFAIR_LOCK_INIT;
         _latestCompletedBuf = NULL;
+        _hasPrevBoneRots = NO;
+        _nextBlinkIn = 2.8f;
+        _blinkTimer = 0.0f;
+        _actionLock = OS_UNFAIR_LOCK_INIT;
+        _activeAction = 0;
+        _actionStartTime = 0.0;
 
         if (_device) {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, _device, NULL, &_textureCache);
@@ -530,6 +545,13 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     _bgImageModDate = mod;
 }
 
+- (void)triggerActionPreset:(NSInteger)preset {
+    os_unfair_lock_lock(&_actionLock);
+    _activeAction = (preset >= 0 && preset <= 4) ? preset : 0;
+    _actionStartTime = CFAbsoluteTimeGetCurrent();
+    os_unfair_lock_unlock(&_actionLock);
+}
+
 - (void)applyConfig:(VRMCamConfig *)config {
     if (!_device) return;
     if (config.backgroundMode == VRMCamBackgroundModeCustomImage) {
@@ -554,6 +576,9 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         _loadedModelPath = desiredPath;
         _loadedModelDisplayName = loaded.modelName;
         _hasLoadedVRM = YES;
+        _hasPrevBoneRots = NO;
+        _prevBoneRots.clear();
+        _smoothedExprs.clear();
         NSLog(@"[VRMCam] Loaded VRM model: %@ (primitives=%lu, vrm1=%d)",
               loaded.modelName, (unsigned long)loaded->primitives.size(), loaded.isVRM1);
     } else {
@@ -671,17 +696,33 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     _lastRenderTime = now;
     if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / 30.0f;
 
-    // Update VRM pose, expressions, and spring bones
+    // Update VRM pose, living actions, 0.45s quaternion slerp crossfade, expressions, and spring bones
     if (_vrmModel) {
         [_vrmModel resetPoseToRest];
         [_vrmModel applyNaturalArmPose];
 
         float tNow = (float)now;
         float yawSign = _vrmModel.isVRM1 ? 1.0f : -1.0f;
-        // Organic alive idle breathing & micro weight shift
-        float breath = sinf(tNow * 2.0f) * 0.022f;
-        float idleSway = sinf(tNow * 0.85f) * 0.018f;
-        float armBreath = sinf(tNow * 2.0f - 0.5f) * 0.030f;
+
+        // Read active procedural action (auto-returns smoothly to 0=Relax after ~4.2s)
+        NSInteger curAction = 0;
+        float actionAge = 0.0f;
+        os_unfair_lock_lock(&_actionLock);
+        curAction = _activeAction;
+        if (curAction > 0) {
+            actionAge = (float)(now - _actionStartTime);
+            float dur = (curAction == 3 || curAction == 4) ? 4.5f : 4.0f;
+            if (actionAge > dur) {
+                _activeAction = 0;
+                curAction = 0;
+            }
+        }
+        os_unfair_lock_unlock(&_actionLock);
+
+        // Organic alive idle breathing & multi-frequency micro weight shift
+        float breath = sinf(tNow * 1.9f) * 0.022f + sinf(tNow * 0.65f) * 0.008f;
+        float idleSway = sinf(tNow * 0.85f) * 0.020f;
+        float armBreath = sinf(tNow * 1.9f - 0.5f) * 0.032f;
 
         auto applyBoneDelta = [&](const char *bone, float yaw, float pitch, float roll, BOOL onCurrent) {
             auto it = _vrmModel->humanoidBones.find(bone);
@@ -701,56 +742,162 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         float hRoll = config.enableFaceTracking ? faceState.headRoll : idleSway;
         float leanX = config.enableFaceTracking ? (faceState.faceOffsetX * 0.14f) : 0.0f;
 
-        // Full upper-body kinematic cascade (spine -> chest -> shoulders -> arms -> neck -> head -> eyes)
+        // Action overlay offsets (head/chest accents + arm choreography)
+        float actHeadRoll = 0.0f, actHeadPitch = 0.0f, actChestBounce = 0.0f;
+        float actHappyBoost = 0.0f, actRelaxedBoost = 0.0f, actSurprisedBoost = 0.0f;
+
+        if (curAction == 1) {
+            // Wave (挥手打招呼)
+            float wave = sinf(actionAge * 7.5f) * 0.34f;
+            actHeadRoll = 0.14f;
+            actHappyBoost = 0.78f;
+            applyBoneDelta("rightShoulder", 0.0f, 0.0f, 0.18f, NO);
+            applyBoneDelta("rightUpperArm", 0.25f, -0.35f, -0.35f, NO);
+            applyBoneDelta("rightLowerArm", 0.35f, 0.0f, -1.35f + wave, NO);
+            applyBoneDelta("rightHand", 0.0f, 0.0f, wave * 0.45f, NO);
+        } else if (curAction == 2) {
+            // Cheer / Clapping (开心鼓掌)
+            float clap = 0.5f + 0.5f * sinf(actionAge * 9.5f);
+            actChestBounce = clap * 0.045f;
+            actHappyBoost = 0.88f;
+            applyBoneDelta("leftUpperArm",  -0.65f, -0.35f, -0.78f, NO);
+            applyBoneDelta("rightUpperArm",  0.65f, -0.35f,  0.78f, NO);
+            applyBoneDelta("leftLowerArm",  -0.85f + clap * 0.28f, 0.0f,  0.45f, NO);
+            applyBoneDelta("rightLowerArm",  0.85f - clap * 0.28f, 0.0f, -0.45f, NO);
+        } else if (curAction == 3) {
+            // Thinking (托腮思考)
+            actHeadRoll = -0.16f;
+            actHeadPitch = -0.08f;
+            actSurprisedBoost = 0.22f;
+            applyBoneDelta("rightUpperArm", 0.55f, -0.55f,  0.55f, NO);
+            applyBoneDelta("rightLowerArm", 0.65f, -0.25f, -1.65f, NO);
+            applyBoneDelta("leftUpperArm", -0.20f, -0.15f, -0.95f, NO);
+            applyBoneDelta("leftLowerArm", -0.55f,  0.0f,   0.35f, NO);
+        } else if (curAction == 4) {
+            // Shy / Blush (害羞歪头)
+            float shySway = sinf(actionAge * 3.0f) * 0.06f;
+            actHeadRoll = 0.22f + shySway;
+            actHeadPitch = 0.10f;
+            actRelaxedBoost = 0.72f;
+            actHappyBoost = 0.35f;
+            applyBoneDelta("leftShoulder",  0.0f, 0.0f, -0.14f, NO);
+            applyBoneDelta("rightShoulder", 0.0f, 0.0f,  0.14f, NO);
+            applyBoneDelta("leftUpperArm",  -0.42f, -0.22f, -0.88f, NO);
+            applyBoneDelta("rightUpperArm",  0.42f, -0.22f,  0.88f, NO);
+            applyBoneDelta("leftLowerArm",  -0.75f,  0.0f,   0.55f, NO);
+            applyBoneDelta("rightLowerArm",  0.75f,  0.0f,  -0.55f, NO);
+        } else {
+            // Relax (自然待机)
+            applyBoneDelta("leftShoulder",  0.0f, 0.0f, -breath * 0.9f - hRoll * 0.12f, NO);
+            applyBoneDelta("rightShoulder", 0.0f, 0.0f,  breath * 0.9f - hRoll * 0.12f, NO);
+            applyBoneDelta("leftUpperArm",  0.0f, 0.0f, -armBreath, YES);
+            applyBoneDelta("rightUpperArm", 0.0f, 0.0f,  armBreath, YES);
+        }
+
+        // Full upper-body kinematic cascade (layered seamlessly with live face tracking)
         applyBoneDelta("spine",       hYaw * 0.16f, hPitch * 0.12f + breath * 0.4f, hRoll * 0.14f - leanX * 0.45f + idleSway, NO);
-        applyBoneDelta("chest",       hYaw * 0.18f, hPitch * 0.14f + breath,        hRoll * 0.16f - leanX * 0.35f, NO);
+        applyBoneDelta("chest",       hYaw * 0.18f, hPitch * 0.14f + breath + actChestBounce, hRoll * 0.16f - leanX * 0.35f, NO);
         applyBoneDelta("upperChest",  hYaw * 0.12f, hPitch * 0.10f + breath * 0.5f, hRoll * 0.10f, NO);
-        applyBoneDelta("leftShoulder",  0.0f, 0.0f, -breath * 0.9f - hRoll * 0.12f, NO);
-        applyBoneDelta("rightShoulder", 0.0f, 0.0f,  breath * 0.9f - hRoll * 0.12f, NO);
-        applyBoneDelta("leftUpperArm",  0.0f, 0.0f, -armBreath, YES);
-        applyBoneDelta("rightUpperArm", 0.0f, 0.0f,  armBreath, YES);
-        applyBoneDelta("neck",        hYaw * 0.30f, hPitch * 0.35f, hRoll * 0.28f, NO);
-        applyBoneDelta("head",        hYaw * 0.58f, hPitch * 0.65f, hRoll * 0.55f, NO);
-        // Subtle lively eye saccade / gaze tracking
-        float eyeYaw = hYaw * 0.14f + sinf(tNow * 1.3f) * 0.02f;
-        float eyePitch = hPitch * 0.10f;
+        applyBoneDelta("neck",        hYaw * 0.30f, hPitch * 0.35f + actHeadPitch * 0.35f, hRoll * 0.28f + actHeadRoll * 0.35f, NO);
+        applyBoneDelta("head",        hYaw * 0.58f, hPitch * 0.65f + actHeadPitch * 0.65f, hRoll * 0.55f + actHeadRoll * 0.65f, NO);
+        float eyeYaw = hYaw * 0.14f + sinf(tNow * 1.3f) * 0.025f;
+        float eyePitch = hPitch * 0.10f + ((curAction == 3) ? -0.10f : 0.0f);
         applyBoneDelta("leftEye",  eyeYaw, eyePitch, 0.0f, NO);
         applyBoneDelta("rightEye", eyeYaw, eyePitch, 0.0f, NO);
 
+        // 0.45s crossFadeTo-style quaternion slerp across all humanoid bones (zero popping / snapping)
+        size_t nodeCount = _vrmModel->nodes.size();
+        if (!_hasPrevBoneRots || _prevBoneRots.size() != nodeCount) {
+            _prevBoneRots.resize(nodeCount);
+            for (size_t i = 0; i < nodeCount; i++) {
+                _prevBoneRots[i] = _vrmModel->nodes[i].rotation;
+            }
+            _hasPrevBoneRots = YES;
+        } else {
+            float bodyAlpha = 1.0f - expf(-dt * 7.5f);  // ~0.45s smooth crossfade (matches voiceforge-pro)
+            float headAlpha = 1.0f - expf(-dt * 15.0f); // silky yet responsive head/eye follow
+            for (const auto &kv : _vrmModel->humanoidBones) {
+                int idx = kv.second;
+                if (idx < 0 || idx >= (int)nodeCount) continue;
+                BOOL isHeadGroup = (kv.first == "head" || kv.first == "neck" || kv.first == "leftEye" || kv.first == "rightEye");
+                float a = isHeadGroup ? headAlpha : bodyAlpha;
+                simd_quatf prevQ = _prevBoneRots[idx];
+                simd_quatf targetQ = _vrmModel->nodes[idx].rotation;
+                // Ensure shortest-path slerp (avoid 360-degree flip when dot < 0)
+                if (simd_dot(prevQ.vector, targetQ.vector) < 0.0f) {
+                    targetQ = simd_quaternion(-targetQ.vector);
+                }
+                simd_quatf blended = simd_normalize(simd_slerp(prevQ, targetQ, a));
+                _vrmModel->nodes[idx].rotation = blended;
+                _prevBoneRots[idx] = blended;
+            }
+        }
+
+        // VoiceForge-Pro style randomized natural blink (2.6~6.0s random interval, 0.18s half-sine)
+        _nextBlinkIn -= dt;
+        if (_nextBlinkIn <= 0.0f) {
+            _blinkTimer = 0.18f;
+            float r01 = (float)(arc4random_uniform(1000)) / 1000.0f;
+            _nextBlinkIn = 2.6f + r01 * 3.4f;
+        }
+        float autoBlink = 0.0f;
+        if (_blinkTimer > 0.0f) {
+            _blinkTimer = std::max(0.0f, _blinkTimer - dt);
+            autoBlink = sinf((_blinkTimer / 0.18f) * (float)M_PI);
+        }
+
+        // Build target expression map and apply VoiceForge-Pro exponential smoothing
+        std::unordered_map<std::string, float> targetExpr;
         if (config.enableFaceTracking) {
-            std::unordered_map<std::string, float> expW;
-            // Subtle natural auto-blink every ~4.2s when eyes are open
-            float cycle = fmodf(tNow, 4.2f);
-            float autoBlink = (cycle > 4.02f) ? sinf(((cycle - 4.02f) / 0.18f) * (float)M_PI) : 0.0f;
             float bL = std::max(faceState.blinkLeft, autoBlink);
             float bR = std::max(faceState.blinkRight, autoBlink);
-            float avgBlink = 0.5f * (bL + bR);
             if (_vrmModel->expressions.count("blinkLeft") && _vrmModel->expressions.count("blinkRight")) {
-                expW["blinkLeft"] = bL;
-                expW["blinkRight"] = bR;
+                targetExpr["blinkLeft"] = bL;
+                targetExpr["blinkRight"] = bR;
             } else {
-                expW["blink"] = avgBlink;
+                targetExpr["blink"] = 0.5f * (bL + bR);
             }
-            expW["aa"] = faceState.mouthOpen * (1.0f - 0.45f * faceState.mouthRound);
-            expW["ou"] = faceState.mouthRound * 0.85f;
-            expW["happy"] = faceState.mouthSmile * 0.72f;
-            expW["ee"] = faceState.mouthSmile * 0.35f;
-            if (faceState.browRaise > 0.22f) {
-                expW["surprised"] = (faceState.browRaise - 0.22f) * 0.55f;
+            targetExpr["aa"] = faceState.mouthOpen * (1.0f - 0.45f * faceState.mouthRound);
+            targetExpr["ou"] = faceState.mouthRound * 0.85f;
+            targetExpr["happy"] = std::max(faceState.mouthSmile * 0.72f, actHappyBoost);
+            targetExpr["ee"] = faceState.mouthSmile * 0.35f;
+            targetExpr["relaxed"] = actRelaxedBoost;
+            float surp = (faceState.browRaise > 0.22f) ? (faceState.browRaise - 0.22f) * 0.55f : 0.0f;
+            targetExpr["surprised"] = std::max(surp, actSurprisedBoost);
+        } else {
+            if (_vrmModel->expressions.count("blinkLeft") && _vrmModel->expressions.count("blinkRight")) {
+                targetExpr["blinkLeft"] = autoBlink;
+                targetExpr["blinkRight"] = autoBlink;
+            } else {
+                targetExpr["blink"] = autoBlink;
             }
-            if (config.manualExpression == VRMCamManualExpressionHappy) expW["happy"] = 1.0f;
-            else if (config.manualExpression == VRMCamManualExpressionSurprised) expW["surprised"] = 1.0f;
-            else if (config.manualExpression == VRMCamManualExpressionBlink) { expW["blink"] = 1.0f; expW["blinkLeft"] = 1.0f; expW["blinkRight"] = 1.0f; }
-            else if (config.manualExpression == VRMCamManualExpressionMouthOpen) expW["aa"] = 0.9f;
-            [_vrmModel applyExpressionWeights:expW];
-        } else if (config.manualExpression != VRMCamManualExpressionAuto) {
-            std::unordered_map<std::string, float> expW;
-            if (config.manualExpression == VRMCamManualExpressionHappy) expW["happy"] = 1.0f;
-            else if (config.manualExpression == VRMCamManualExpressionSurprised) expW["surprised"] = 1.0f;
-            else if (config.manualExpression == VRMCamManualExpressionBlink) { expW["blink"] = 1.0f; expW["blinkLeft"] = 1.0f; expW["blinkRight"] = 1.0f; }
-            else if (config.manualExpression == VRMCamManualExpressionMouthOpen) expW["aa"] = 0.9f;
-            [_vrmModel applyExpressionWeights:expW];
+            targetExpr["happy"] = actHappyBoost;
+            targetExpr["relaxed"] = actRelaxedBoost;
+            targetExpr["surprised"] = actSurprisedBoost;
         }
+        if (config.manualExpression == VRMCamManualExpressionHappy) targetExpr["happy"] = 1.0f;
+        else if (config.manualExpression == VRMCamManualExpressionSurprised) targetExpr["surprised"] = 1.0f;
+        else if (config.manualExpression == VRMCamManualExpressionBlink) {
+            targetExpr["blink"] = 1.0f; targetExpr["blinkLeft"] = 1.0f; targetExpr["blinkRight"] = 1.0f;
+        } else if (config.manualExpression == VRMCamManualExpressionMouthOpen) {
+            targetExpr["aa"] = 0.9f;
+        }
+
+        // Smooth all active expression channels exponentially (dt*18 for blink/mouth, dt*7 for emotions)
+        static const char *kTrackedExprs[] = { "blink", "blinkLeft", "blinkRight", "aa", "ou", "ee", "happy", "relaxed", "surprised" };
+        for (const char *ename : kTrackedExprs) {
+            std::string key(ename);
+            float tVal = 0.0f;
+            auto it = targetExpr.find(key);
+            if (it != targetExpr.end()) tVal = it->second;
+            BOOL isFast = (key == "blink" || key == "blinkLeft" || key == "blinkRight" || key == "aa" || key == "ou" || key == "ee");
+            float eAlpha = 1.0f - expf(-dt * (isFast ? 18.0f : 7.0f));
+            float curVal = _smoothedExprs[key];
+            curVal += (tVal - curVal) * eAlpha;
+            if (curVal < 0.001f) curVal = 0.0f;
+            _smoothedExprs[key] = curVal;
+        }
+        [_vrmModel applyExpressionWeights:_smoothedExprs];
 
         [_vrmModel updateWorldMatrices];
         if (config.enableSpringBone) {

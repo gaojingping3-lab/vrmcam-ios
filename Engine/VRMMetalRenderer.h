@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) BOOL hasLoadedVRM;
 
 - (void)applyConfig:(VRMCamConfig *)config;
+- (void)triggerActionPreset:(NSInteger)preset;
 - (nullable CVPixelBufferRef)renderFrameForSourceBuffer:(CVPixelBufferRef)sourceBuffer
                                               faceState:(VRMFaceState)faceState
                                                  config:(VRMCamConfig *)config CF_RETURNS_RETAINED;
