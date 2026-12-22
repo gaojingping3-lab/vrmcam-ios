@@ -7,6 +7,7 @@
 		<key>Bundles</key>
 		<array>
 			<string>com.ss.iphone.ugc.Aweme</string>
+			<string>com.ss.iphone.ugc.aweme.lite</string>
 		</array>
 	</dict>
 </dict>
