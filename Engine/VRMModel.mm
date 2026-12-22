@@ -885,10 +885,13 @@ static std::string VRMNormalizeExpressionName(NSString *rawName) {
             sb.initialized = YES;
         }
 
-        simd_float3 vel = (sb.currentTail - sb.prevTail) * (1.0f - std::min(sb.dragForce, 0.9f));
+        float drag = std::max(0.35f, std::min(sb.dragForce, 0.82f));
+        float stiff = std::max(0.65f, std::min(sb.stiffness, 2.5f));
+        float grav = std::max(0.18f, sb.gravityPower);
+        simd_float3 vel = (sb.currentTail - sb.prevTail) * (1.0f - drag);
         simd_float3 nextTail = sb.currentTail + vel
-                             + (restTail - sb.currentTail) * (sb.stiffness * clampedDt * 8.0f)
-                             + sb.gravityDir * (sb.gravityPower * clampedDt * 0.5f);
+                             + (restTail - sb.currentTail) * std::min(0.65f, stiff * clampedDt * 12.0f)
+                             + sb.gravityDir * (grav * clampedDt * 0.35f);
 
         // Sphere collider push-out (keeps hair from clipping through head/face)
         for (const auto &col : springColliders) {
@@ -924,7 +927,7 @@ static std::string VRMNormalizeExpressionName(NSString *rawName) {
             if (dot < 0.9999f) {
                 simd_float3 axis = simd_cross(a, b);
                 if (simd_length(axis) > 1e-5f) {
-                    float angle = std::min(acosf(dot) * sMul, 0.55f);
+                    float angle = std::min(acosf(dot) * sMul, 0.36f);
                     // Convert world delta into local space approximately
                     simd_float3x3 invParentRot = simd_transpose(simd_matrix(
                         simd_normalize(simd_make_float3(parentWorld.columns[0].x, parentWorld.columns[0].y, parentWorld.columns[0].z)),

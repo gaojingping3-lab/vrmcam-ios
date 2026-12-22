@@ -118,22 +118,43 @@ fragment float4 vrm_fragment_main(
         discard_fragment();
     }
 
-    // MToon-style cel shading + soft rim light
+    // 3-Point 3D Studio Anime Shading (depth, form shadow, specular sheen, rim separation)
     float3 N = normalize(in.worldNormal);
     float3 L = normalize(u.lightDir.xyz);
     float3 V = normalize(u.cameraPos.xyz - in.worldPos);
 
+    // Soft-core toon ramp + half-Lambert 3D sculptural shading
     float ndl = dot(N, L);
-    float toonStep = smoothstep(-0.08, 0.14, ndl);
-    float3 litColor = albedo.rgb;
-    float3 shadeColor = albedo.rgb * u.shadeColor.rgb;
-    float3 finalRGB = mix(shadeColor, litColor, toonStep);
+    float halfLambert = ndl * 0.5 + 0.5;
+    float toonRamp = smoothstep(-0.18, 0.28, ndl);
+    float sculpt = mix(halfLambert, toonRamp, 0.62);
 
-    // Subtle rim highlight
-    float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.2) * 0.16;
-    finalRGB += float3(rim);
+    // Hemisphere ambient (slight warm top, deeper cool underside for 3D volume)
+    float hemi = N.y * 0.5 + 0.5;
+    float3 hemiTint = mix(float3(0.84, 0.85, 0.92), float3(1.03, 1.01, 0.99), hemi);
 
-    return float4(clamp(finalRGB, 0.0, 1.0), albedo.a);
+    // Deeper shaded tone so skin/hair/clothes have clear 3D form instead of flat white
+    float3 shadeTint = min(u.shadeColor.rgb, float3(0.76, 0.72, 0.80));
+    float3 baseLit = albedo.rgb * 0.96 * hemiTint;
+    float3 baseShade = albedo.rgb * shadeTint * 0.82;
+    float3 finalRGB = mix(baseShade, baseLit, sculpt);
+
+    // Crisp specular sheen (gives life to hair strands and eyes)
+    float3 H = normalize(L + V);
+    float spec = pow(max(dot(N, H), 0.0), 26.0) * 0.13 * smoothstep(0.0, 0.35, ndl);
+    finalRGB += float3(1.0, 0.98, 0.96) * spec;
+
+    // Back-left studio rim light for 3D depth separation from background
+    float3 rimL = normalize(float3(-0.65, 0.45, -0.60));
+    float fresnel = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.4);
+    float rimMask = smoothstep(-0.2, 0.6, dot(N, rimL) + 0.35);
+    finalRGB += float3(0.86, 0.90, 1.0) * (fresnel * rimMask * 0.24);
+
+    // Gentle S-curve contrast polish (prevents washed-out sticker appearance)
+    finalRGB = clamp(finalRGB, 0.0, 1.0);
+    finalRGB = mix(finalRGB, finalRGB * finalRGB * (3.0 - 2.0 * finalRGB), 0.16);
+
+    return float4(finalRGB, albedo.a);
 }
 
 struct BGOut {
@@ -177,9 +198,11 @@ fragment float4 bg_fragment_main(
 {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     if (u.mode == 0) {
-        // Subtle vertical studio gradient from solidColor
-        float grad = mix(0.84, 1.12, 1.0 - in.uv.y);
-        return float4(clamp(u.solidColor.rgb * grad, 0.0, 1.0), 1.0);
+        // Studio radial spotlight + vertical depth gradient
+        float2 centered = in.uv - float2(0.5, 0.42);
+        float vig = clamp(1.0 - dot(centered, centered) * 1.15, 0.55, 1.15);
+        float grad = mix(0.82, 1.08, 1.0 - in.uv.y);
+        return float4(clamp(u.solidColor.rgb * grad * vig, 0.0, 1.0), 1.0);
     } else if (u.mode == 1) {
         return bgImage.sample(s, in.uv);
     } else {
@@ -591,8 +614,8 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     if (overrideVal >= 1 && overrideVal <= 4) {
         rotTurns = overrideVal - 1;
     } else if (srcW > srcH) {
-        // Front camera NV12 buffers on iOS are typically landscape-right (90 deg rotated)
-        rotTurns = 1;
+        // Front camera NV12 buffers on iOS Douyin are landscape-left (270 deg for upright)
+        rotTurns = 3;
     }
 
     size_t renW = (rotTurns == 1 || rotTurns == 3) ? srcH : srcW;
@@ -623,43 +646,67 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
         [_vrmModel resetPoseToRest];
         [_vrmModel applyNaturalArmPose];
 
-        // Subtle idle breathing
-        float breath = sinf((float)now * 2.1f) * 0.015f;
-        auto chestIt = _vrmModel->humanoidBones.find("chest");
-        if (chestIt != _vrmModel->humanoidBones.end()) {
-            int idx = chestIt->second;
-            simd_quatf qb = simd_quaternion(breath, simd_make_float3(1, 0, 0));
-            _vrmModel->nodes[idx].rotation = simd_normalize(simd_mul(_vrmModel->nodes[idx].baseRotation, qb));
-        }
+        float tNow = (float)now;
+        float yawSign = _vrmModel.isVRM1 ? 1.0f : -1.0f;
+        // Organic alive idle breathing & micro weight shift
+        float breath = sinf(tNow * 2.0f) * 0.022f;
+        float idleSway = sinf(tNow * 0.85f) * 0.018f;
+        float armBreath = sinf(tNow * 2.0f - 0.5f) * 0.030f;
+
+        auto applyBoneDelta = [&](const char *bone, float yaw, float pitch, float roll, BOOL onCurrent) {
+            auto it = _vrmModel->humanoidBones.find(bone);
+            if (it == _vrmModel->humanoidBones.end()) return;
+            int idx = it->second;
+            if (idx < 0 || idx >= (int)_vrmModel->nodes.size()) return;
+            simd_quatf qy = simd_quaternion(yaw * yawSign, simd_make_float3(0, 1, 0));
+            simd_quatf qp = simd_quaternion(pitch, simd_make_float3(1, 0, 0));
+            simd_quatf qr = simd_quaternion(roll * yawSign, simd_make_float3(0, 0, 1));
+            simd_quatf delta = simd_mul(qy, simd_mul(qp, qr));
+            simd_quatf base = onCurrent ? _vrmModel->nodes[idx].rotation : _vrmModel->nodes[idx].baseRotation;
+            _vrmModel->nodes[idx].rotation = simd_normalize(simd_mul(base, delta));
+        };
+
+        float hYaw = config.enableFaceTracking ? faceState.headYaw : sinf(tNow * 0.7f) * 0.10f;
+        float hPitch = config.enableFaceTracking ? faceState.headPitch : sinf(tNow * 0.5f) * 0.04f;
+        float hRoll = config.enableFaceTracking ? faceState.headRoll : idleSway;
+        float leanX = config.enableFaceTracking ? (faceState.faceOffsetX * 0.14f) : 0.0f;
+
+        // Full upper-body kinematic cascade (spine -> chest -> shoulders -> arms -> neck -> head -> eyes)
+        applyBoneDelta("spine",       hYaw * 0.16f, hPitch * 0.12f + breath * 0.4f, hRoll * 0.14f - leanX * 0.45f + idleSway, NO);
+        applyBoneDelta("chest",       hYaw * 0.18f, hPitch * 0.14f + breath,        hRoll * 0.16f - leanX * 0.35f, NO);
+        applyBoneDelta("upperChest",  hYaw * 0.12f, hPitch * 0.10f + breath * 0.5f, hRoll * 0.10f, NO);
+        applyBoneDelta("leftShoulder",  0.0f, 0.0f, -breath * 0.9f - hRoll * 0.12f, NO);
+        applyBoneDelta("rightShoulder", 0.0f, 0.0f,  breath * 0.9f - hRoll * 0.12f, NO);
+        applyBoneDelta("leftUpperArm",  0.0f, 0.0f, -armBreath, YES);
+        applyBoneDelta("rightUpperArm", 0.0f, 0.0f,  armBreath, YES);
+        applyBoneDelta("neck",        hYaw * 0.30f, hPitch * 0.35f, hRoll * 0.28f, NO);
+        applyBoneDelta("head",        hYaw * 0.58f, hPitch * 0.65f, hRoll * 0.55f, NO);
+        // Subtle lively eye saccade / gaze tracking
+        float eyeYaw = hYaw * 0.14f + sinf(tNow * 1.3f) * 0.02f;
+        float eyePitch = hPitch * 0.10f;
+        applyBoneDelta("leftEye",  eyeYaw, eyePitch, 0.0f, NO);
+        applyBoneDelta("rightEye", eyeYaw, eyePitch, 0.0f, NO);
 
         if (config.enableFaceTracking) {
-            float yawSign = _vrmModel.isVRM1 ? 1.0f : -1.0f;
-            auto applyRot = [&](const char *bone, float yaw, float pitch, float roll) {
-                auto it = _vrmModel->humanoidBones.find(bone);
-                if (it == _vrmModel->humanoidBones.end()) return;
-                int idx = it->second;
-                if (idx < 0 || idx >= (int)_vrmModel->nodes.size()) return;
-                simd_quatf qy = simd_quaternion(yaw * yawSign, simd_make_float3(0, 1, 0));
-                simd_quatf qp = simd_quaternion(pitch, simd_make_float3(1, 0, 0));
-                simd_quatf qr = simd_quaternion(roll * yawSign, simd_make_float3(0, 0, 1));
-                simd_quatf delta = simd_mul(qy, simd_mul(qp, qr));
-                _vrmModel->nodes[idx].rotation = simd_normalize(simd_mul(_vrmModel->nodes[idx].baseRotation, delta));
-            };
-            applyRot("neck", faceState.headYaw * 0.35f, faceState.headPitch * 0.35f, faceState.headRoll * 0.30f);
-            applyRot("head", faceState.headYaw * 0.65f, faceState.headPitch * 0.65f, faceState.headRoll * 0.60f);
-
             std::unordered_map<std::string, float> expW;
-            float avgBlink = 0.5f * (faceState.blinkLeft + faceState.blinkRight);
+            // Subtle natural auto-blink every ~4.2s when eyes are open
+            float cycle = fmodf(tNow, 4.2f);
+            float autoBlink = (cycle > 4.02f) ? sinf(((cycle - 4.02f) / 0.18f) * (float)M_PI) : 0.0f;
+            float bL = std::max(faceState.blinkLeft, autoBlink);
+            float bR = std::max(faceState.blinkRight, autoBlink);
+            float avgBlink = 0.5f * (bL + bR);
             if (_vrmModel->expressions.count("blinkLeft") && _vrmModel->expressions.count("blinkRight")) {
-                expW["blinkLeft"] = faceState.blinkLeft;
-                expW["blinkRight"] = faceState.blinkRight;
+                expW["blinkLeft"] = bL;
+                expW["blinkRight"] = bR;
             } else {
                 expW["blink"] = avgBlink;
             }
-            expW["aa"] = faceState.mouthOpen;
-            expW["happy"] = faceState.mouthSmile * 0.7f;
-            if (faceState.browRaise > 0.25f) {
-                expW["surprised"] = (faceState.browRaise - 0.25f) * 0.5f;
+            expW["aa"] = faceState.mouthOpen * (1.0f - 0.45f * faceState.mouthRound);
+            expW["ou"] = faceState.mouthRound * 0.85f;
+            expW["happy"] = faceState.mouthSmile * 0.72f;
+            expW["ee"] = faceState.mouthSmile * 0.35f;
+            if (faceState.browRaise > 0.22f) {
+                expW["surprised"] = (faceState.browRaise - 0.22f) * 0.55f;
             }
             if (config.manualExpression == VRMCamManualExpressionHappy) expW["happy"] = 1.0f;
             else if (config.manualExpression == VRMCamManualExpressionSurprised) expW["surprised"] = 1.0f;
@@ -824,7 +871,7 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
                 VRMFrameUniforms fu;
                 fu.viewProj = viewProj;
                 fu.modelMatrix = item.modelMat;
-                fu.lightDir = simd_make_float4(0.35f, 0.75f, 0.85f, 0.0f);
+                fu.lightDir = simd_make_float4(0.58f, 0.62f, 0.52f, 0.0f);
                 fu.cameraPos = simd_make_float4(eye.x, eye.y, eye.z, 1.0f);
                 fu.baseColor = mat.baseColorFactor;
                 fu.shadeColor = mat.shadeColorFactor;
