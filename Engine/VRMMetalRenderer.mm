@@ -1026,7 +1026,7 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
     // Async double-buffered submission: don't stall Douyin's camera thread once warmed up
     if (hasWarmFrame) {
         CVPixelBufferRetain(outBuf);
-        __weak typeof(self) weakSelf = self;
+        __weak VRMMetalRenderer *weakSelf = self;
         dispatch_semaphore_t sem = _inFlightSem;
         [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
             if (camYRef) CFRelease(camYRef);
@@ -1034,7 +1034,7 @@ static void VRMBuildSphereMesh(std::vector<VRMVertex> &verts, std::vector<uint32
             if (outYRef) CFRelease(outYRef);
             if (outUVRef) CFRelease(outUVRef);
             if (outBGRARef) CFRelease(outBGRARef);
-            __strong typeof(weakSelf) strongSelf = weakSelf;
+            __strong VRMMetalRenderer *strongSelf = weakSelf;
             if (strongSelf) {
                 os_unfair_lock_lock(&strongSelf->_latestLock);
                 if (strongSelf->_latestCompletedBuf) CVPixelBufferRelease(strongSelf->_latestCompletedBuf);
